@@ -1,0 +1,73 @@
+<header class="page-head"><h1 class="page-title">Pan &amp; tilt</h1></header>
+<div id="ptz_container">
+<style>
+#ptz_container .ptz-wrap{max-width:30rem}
+#ptz_container .ptz-pad{display:grid;grid-template-columns:repeat(3,4.5rem);grid-template-rows:repeat(3,4.5rem);gap:.5rem;justify-content:center;margin:1rem auto}
+#ptz_container .ptz-pad button{font-size:1.4rem;border-radius:14px;border:1px solid var(--ui-border,#e3e6ea);background:var(--ui-surface,#f7f8fa);cursor:pointer;touch-action:none;-webkit-user-select:none;user-select:none}
+#ptz_container .ptz-pad button:active{background:var(--ui-primary,#3b82f6);color:#fff}
+#ptz_container .ptz-pad button:disabled{opacity:.3;cursor:default}
+#ptz_container .ptz-up{grid-column:2;grid-row:1}
+#ptz_container .ptz-left{grid-column:1;grid-row:2}
+#ptz_container .ptz-stop{grid-column:2;grid-row:2;font-size:.9rem}
+#ptz_container .ptz-right{grid-column:3;grid-row:2}
+#ptz_container .ptz-down{grid-column:2;grid-row:3}
+#ptz_container .ptz-ctl{display:flex;align-items:center;gap:.75rem;margin:.75rem 0}
+#ptz_container .ptz-ctl label{min-width:5rem;color:var(--ui-muted,#6b7280);font-size:.85rem}
+#ptz_container .ptz-ctl input[type=range]{flex:1}
+#ptz_container .ptz-msg{font-size:.85rem;min-height:1.2em;margin-top:.6rem}
+#ptz_container .ptz-hint{color:var(--ui-muted,#6b7280);font-size:.8rem;margin-top:.5rem}
+</style>
+<div class="ptz-wrap">
+<p class="ptz-hint">Press and hold a direction to move; release to stop. Hold does one burst and stops on release.</p>
+<div class="ptz-pad" id="ptz_pad">
+<button class="ptz-up"    data-axis="tilt" data-action="up"    aria-label="Tilt up">&#9650;</button>
+<button class="ptz-left"  data-axis="pan"  data-action="left"  aria-label="Pan left">&#9664;</button>
+<button class="ptz-stop"  data-stop="1"     aria-label="Stop">STOP</button>
+<button class="ptz-right" data-axis="pan"  data-action="right" aria-label="Pan right">&#9654;</button>
+<button class="ptz-down"  data-axis="tilt" data-action="down"  aria-label="Tilt down">&#9660;</button>
+</div>
+<div class="ptz-ctl">
+<label for="ptz_speed">Speed</label>
+<input type="range" id="ptz_speed" min="1" max="200" value="120">
+<span id="ptz_speed_val">120</span>
+</div>
+<div class="ptz-ctl">
+<label for="ptz_steps">Burst</label>
+<input type="range" id="ptz_steps" min="16" max="1024" step="16" value="256">
+<span id="ptz_steps_val">256</span>
+</div>
+<p class="ptz-msg" id="ptz_msg" aria-live="polite"></p>
+</div>
+</div>
+<script>(function(){
+  var root=document.getElementById("ptz_container");if(!root)return;
+  var EUI=window.EliteUI||{},post=function(q){return (EUI.csrfFetch||fetch)("cgi-bin/motor.cgi?"+q,{method:"POST"}).then(function(r){return r.json()})};
+  var d=function(t){return window.tc100T?window.tc100T(t):t};
+  function r(id){return document.getElementById(id)}
+  function msg(t,err){var m=r("ptz_msg");if(m){m.textContent=d(t||"");m.style.color=err?"#ef4444":""}}
+  var speedEl=r("ptz_speed"),stepsEl=r("ptz_steps");
+  speedEl.addEventListener("input",function(){r("ptz_speed_val").textContent=speedEl.value});
+  stepsEl.addEventListener("input",function(){r("ptz_steps_val").textContent=stepsEl.value});
+  var pad=r("ptz_pad"),active=null;
+  function enable(on){Array.prototype.forEach.call(pad.querySelectorAll("button"),function(b){b.disabled=!on})}
+  function move(axis,action){
+    msg(d("Moving")+" "+action+"…");
+    post("axis="+axis+"&action="+action+"&steps="+encodeURIComponent(stepsEl.value)+"&speed="+encodeURIComponent(speedEl.value))
+      .then(function(j){if(!j||j.ok===false)throw new Error(j&&j.error||"refused");msg("")})
+      .catch(function(e){msg(d("Error:")+" "+e.message,true)})
+  }
+  function stop(axis){post("axis="+(axis||"pan")+"&action=stop").catch(function(){});if(axis==="pan"||!axis)post("axis=tilt&action=stop").catch(function(){})}
+  Array.prototype.forEach.call(pad.querySelectorAll("button"),function(b){
+    if(b.dataset.stop){b.addEventListener("click",function(){stop();msg(d("Stopped."))});return}
+    var axis=b.dataset.axis,action=b.dataset.action;
+    b.addEventListener("pointerdown",function(e){e.preventDefault();active=axis;move(axis,action)});
+    var end=function(){if(active){var a=active;active=null;post("axis="+a+"&action=stop").catch(function(){})}};
+    b.addEventListener("pointerup",end);b.addEventListener("pointerleave",end);b.addEventListener("pointercancel",end);
+  });
+  // availability probe
+  enable(false);
+  fetch("cgi-bin/motor.cgi?_="+Date.now(),{cache:"no-store"}).then(function(x){return x.json()}).then(function(j){
+    if(j&&j.available){enable(true);msg("")}
+    else{msg(d("No pan/tilt motor is available on this camera."),true)}
+  }).catch(function(){msg(d("The motor service did not answer."),true)});
+})();</script>

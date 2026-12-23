@@ -27,6 +27,9 @@ fi
 [ "$1" = start ] || exit 0
 C=/dev/console
 log() { echo "[tc100] $*" > $C; }
+# GWell AK3918EV300_JW_F37_V10 (v3/gwell/README.md): JX-H62, RDA5995 Wi-Fi, own flash layout
+GW=0
+grep -q 'gwell,ak3918ev300-jw-f37' /proc/device-tree/compatible 2>/dev/null && GW=1
 
 # 1. SD card
 modprobe vfat 2>/dev/null
@@ -35,7 +38,7 @@ for i in 1 2 3 4 5; do
   for d in /dev/mmcblk0p1 /dev/mmcblk0; do
     [ -b $d ] && mount -t vfat -o rw,noatime $d /mnt/sd 2>/dev/null && break 2
   done
-  [ -b /dev/mmcblk0 ] || break    # no card slot content: do not wait
+  [ -b /dev/mmcblk0 ] || [ $GW = 1 ] || break    # no card slot content: do not wait (GWell: the card may come later)
   sleep 1
 done
 mountpoint -q /mnt/sd && log "SD card mounted" || log "no SD card"
@@ -125,6 +128,8 @@ PW=
 PWF=$CFGD/user.pwd
 # rescue mode without a password in the saved settings: the one of config/user.pwd on the SD card, if any
 [ -n "$RESCUE" ] && [ ! -s $PWF ] && PWF=/mnt/sd/config/user.pwd
+# GWell without a card: a password the owner put into his own initramfs (build-image.py --overlay), if any
+[ $GW = 1 ] && [ ! -s $PWF ] && [ -s /etc/user.pwd ] && PWF=/etc/user.pwd
 [ -s $PWF ] && PW=$(head -n 1 $PWF)
 if [ -n "$PW" ]; then
   echo "root:$PW" | chpasswd -m 2>/dev/null
@@ -169,7 +174,8 @@ for i in $(seq 50); do ip link show wlan0 >/dev/null 2>&1 && break; sleep 0.2; d
 if ip link show wlan0 >/dev/null 2>&1; then
   # Item 60.4: reject allmulticast on wlan0 to prevent unnecessary USB wakeups from network broadcast/multicast storm
   ip link set wlan0 allmulticast off 2>/dev/null || true
-  ip link set wlan0 up
+  # GWell: the RDA driver once blocked here for good; the rest of the boot must not wait for it
+  if [ $GW = 1 ]; then timeout 30 ip link set wlan0 up; else ip link set wlan0 up; fi
   if grep -q 'ssid=' /etc/wpa_supplicant.conf 2>/dev/null; then
     wpa_supplicant -B -i wlan0 -c /etc/wpa_supplicant.conf >/dev/null 2>&1
     echo "$H" > /tmp/dhcp-hostname
