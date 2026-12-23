@@ -29,6 +29,17 @@ gpio_out() {  # gpio_out N VALUE (exports N as an output first)
   echo "$2" > $G/value 2>/dev/null
 }
 ircut() {  # ircut 1|0
+  # one-pin filter (board profile or boot.conf IRCUT_LEVEL_GPIO): the pin holds its level, high = night unless
+  # IRCUT_NIGHT_LEVEL=0. GWell even without its profile: 593 is the reset button there and must stay an input.
+  lvl=$(kv IRCUT_LEVEL_GPIO); lvl=${lvl:-$(bd IRCUT_LEVEL_GPIO)}
+  [ -n "$lvl" ] || { grep -qs GWell /proc/device-tree/model && lvl=592; }
+  if [ -n "$lvl" ]; then
+    nl=$(kv IRCUT_NIGHT_LEVEL); nl=${nl:-$(bd IRCUT_NIGHT_LEVEL)}
+    [ "$nl" = 0 ] || nl=1
+    [ "$1" = 0 ] || nl=$((1 - nl))
+    gpio_out "$lvl" "$nl"
+    return
+  fi
   day=$(kv IRCUT_DAY_GPIO); night=$(kv IRCUT_NIGHT_GPIO); ms=$(kv IRCUT_PULSE_MS)
   day=${day:-$(bd IRCUT_DAY_GPIO)}; night=${night:-$(bd IRCUT_NIGHT_GPIO)}; ms=${ms:-$(bd IRCUT_PULSE_MS)}
   day=${day:-592}; night=${night:-593}; ms=${ms:-10}	# 10 ms: the stock pulse, R12-06 heard 20 / 20 (was 150)

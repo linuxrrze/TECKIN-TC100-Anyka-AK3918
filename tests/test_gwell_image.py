@@ -2,6 +2,7 @@
 import importlib.util
 import lzma
 import os
+import re
 import struct
 import subprocess
 import sys
@@ -70,3 +71,28 @@ def test_flash_writers_refuse_the_board():
         with open(os.path.join(ROOT, "v3", n)) as f:
             code = [line for line in f if line.strip() and not line.startswith("#")]
         assert code[0].startswith("grep -qs GWell /proc/device-tree/model && {") and "exit 1" in code[0], n
+
+
+def test_ircut_holds_one_pin(tmp_path):
+    """The filter follows the level of GPIO 80 (592); 593 is the reset button of this camera and is never driven."""
+    with open(os.path.join(ROOT, "bin", "setconf")) as f:
+        s = f.read()
+    code = "\n".join(re.findall(r"^(?:kv|bd)\(\).*$", s, re.M)) + "\n" + re.search(r"^ircut\(\).*?^}", s, re.M | re.S).group(0)
+    boot, model = tmp_path / "boot.conf", tmp_path / "model"
+    profile = os.path.join(ROOT, "v3", "gwell", "gwell-h62.conf")
+
+    def run(v, board=profile, boot_text="", model_text="GWell x"):
+        boot.write_text(boot_text)
+        model.write_text(model_text)
+        c = code
+        for a, b in (("/mnt/config/boot.conf", boot), ("/tmp/board.conf", board), ("/proc/device-tree/model", model), ("/tmp/.ircut.lock", tmp_path / "lock")):
+            assert a in c
+            c = c.replace(a, str(b))
+        c = 'gpio_out() { echo "$1=$2"; }\nusleep() { :; }\n' + c + "\nircut %d" % v
+        return subprocess.run(["sh", "-c", c], capture_output=True, text=True, timeout=20).stdout.split()
+
+    assert run(1) == ["592=0"] and run(0) == ["592=1"]
+    assert run(1, board="/none") == ["592=0"] and run(0, board="/none") == ["592=1"]
+    assert run(0, boot_text="IRCUT_NIGHT_LEVEL=0\n") == ["592=0"]
+    assert run(1, boot_text="IRCUT_NIGHT_LEVEL=0\n") == ["592=1"]
+    assert run(0, board="/none", model_text="TC100") == ["592=0", "593=1", "593=0"]

@@ -24,6 +24,7 @@ for f in scripts/index.bundle.min.js settings.html css/ui.pico.min.css scripts/v
 
 # the scripts this branch changes
 for f in autorun-linux66.sh install/install66.sh install/update66.sh install/restore-stock.sh linux66-sd/flashw; do cp "$R/v3/$f" "$OUT/v3/$f"; done
+cp "$R/bin/setconf" "$OUT/bin/setconf"
 mkdir -p "$OUT/v3/gwell"; cp "$G/udhcpc.script" "$G/README.md" "$OUT/v3/gwell/"
 # the scripts above refuse to write the flash of this camera, so the card may hold its profile (it names the tuning file)
 cp "$G/gwell-h62.conf" "$OUT/v3/board/board-gwell-h62.conf"

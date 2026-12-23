@@ -41,14 +41,14 @@ several days are not tested yet.
 | 42 | SD card power, low = on | yes |
 | 49 | sensor reset | yes |
 | 5 | system LED, high = on | no, vendor source |
-| 69 | infrared LEDs, high = on | no, vendor source |
-| 80 | IR-cut filter, low = day | no, vendor source |
-| 81 | reset (line or button, the vendor source has both). One of the two IR-cut pins of the TC100 | no |
+| 69 | infrared LEDs, high = on | no: no glow seen, stock configuration |
+| 80 | IR-cut filter, one pin that holds its level, low = day | it clicks; the direction is from the vendor source |
+| 81 | reset button, input, pressed = low. On the TC100 an IR-cut pin: never drive it here | no, stock configuration |
 | 82 | SD card detect; the kernel does not use it | no, vendor source |
 | 84 | PIR motion sensor, input | no, vendor source |
 
 A GPIO works only when its pad is switched to GPIO in the SoC's shared-pin registers, which the kernel's GPIO driver
-does not do. The motor driver does it for its eight pins.
+does not do. The motor driver does it for its eight pins, `v3/autorun-linux66.sh` for GPIO 69.
 
 ### Flash layout
 
@@ -70,7 +70,8 @@ purpose no profile in `v3/board/`. Flash it with an external programmer and keep
 ### Known limits
 
 - 720p at most, and no 3D noise reduction: the video memory is too small for its reference picture.
-- Infrared LEDs, IR-cut filter, PIR sensor and microphone: not tested.
+- Automatic day / night: not tested. Its brightness limits were measured on the TC100's sensor.
+- Infrared LEDs: not confirmed that the camera has any. PIR sensor and microphone: not tested.
 
 ## Kernel
 

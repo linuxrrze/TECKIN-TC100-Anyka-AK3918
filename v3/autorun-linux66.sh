@@ -16,6 +16,9 @@ fi
 if [ $GW = 1 ]; then
   # synchronous writes: the boot watchdog (ak_wdt_reboot) resets without an unmount, which left broken FAT chains
   for _mp in /mnt /mnt/sd; do grep -q " $_mp vfat " /proc/mounts && mount -o remount,sync "$_mp" 2>/dev/null; done
+  # the pad of the infrared LEDs (GPIO 69) to GPIO: SHAREPIN_CON2 bits 17-18 = 1, the kernel does not do it
+  _c=$(devmem 0x08000078 2>/dev/null)
+  case "$_c" in 0x*) devmem 0x08000078 32 $(( (_c & ~0x60000) | 0x20000 )) ;; esac
   # an older initramfs of this board has neither of the two (web pages: 502; an address asked for but never set)
   [ -x /usr/sbin/httpd ] || { mkdir -p /usr/sbin; ln -sf /bin/busybox /usr/sbin/httpd; }
   if [ ! -x /usr/share/udhcpc/default.script ]; then
