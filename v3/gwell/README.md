@@ -6,6 +6,9 @@ A pan / tilt camera with the same SoC as the TECKIN TC100 this firmware is made 
 TRACKING". Neither names the board, and cameras sold under the same name may hold other parts: compare the board name,
 the sensor and the Wi-Fi chip below.
 
+The vendor's support address is support@gwell.cc (GWell). It is for the original firmware and app only: please do not
+write there about this firmware.
+
 **Status (2026-12-23):** release 3.5.0 runs on the camera with Linux 6.18.67, the kernel in the flash and the system
 on the SD card. Video, web interface, Wi-Fi, SD card, pan / tilt and speaker work. Tested on one camera; runs of
 several days are not tested yet.
