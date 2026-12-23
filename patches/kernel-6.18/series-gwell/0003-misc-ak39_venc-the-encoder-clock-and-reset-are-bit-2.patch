@@ -1,0 +1,36 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: linuxrrze <linuxrrze@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 18:17:14 +0100
+Subject: [PATCH] misc: ak39_venc: the encoder clock and reset are bit 20
+
+AK_CLKCON_VCLK2_VIDEO and AK39_SRESET_VIDEO are both 20 in the vendor 3.4
+tree. With bit 18 the driver never gated or reset the encoder itself.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ drivers/misc/ak39_venc.c | 12 +++++++++++-
+ 1 file changed, 11 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/misc/ak39_venc.c b/drivers/misc/ak39_venc.c
+index 53cd892..373e495 100644
+--- a/drivers/misc/ak39_venc.c
++++ b/drivers/misc/ak39_venc.c
+@@ -37,7 +37,17 @@
+ #define AK_PA_SYSCTRL	0x08000000
+ #define SYSCTRL_CLKGATE	0x1c	/* 1 = gated */
+ #define SYSCTRL_SOFTRST	0x20
+-#define VENC_BIT	BIT(18)	/* same bit in both registers */
++/*
++ * The video-encoder block is bit 20 in both SYSCTRL registers:
++ * AK_CLKCON_VCLK2_VIDEO = (1<<20) in CLOCK_GATE_CTRL1 (0x1c) and
++ * AK39_SRESET_VIDEO = 20 in the soft-reset register (0x20) -- the vendor
++ * uio_video_codec.c resets the core with ak_soft_reset(AK_SRESET_VIDEO).
++ * This was BIT(18) (an unverified guess, bit 18 is not the video block), so
++ * the encoder clock was never ungated and the core never reset; worse, the
++ * userspace-write guard below masks to VENC_BIT, so libakuio could not
++ * enable it either.
++ */
++#define VENC_BIT	BIT(20)	/* video encoder: same bit in both registers */
+ 
+ struct ak39_venc {
+ 	struct miscdevice misc;

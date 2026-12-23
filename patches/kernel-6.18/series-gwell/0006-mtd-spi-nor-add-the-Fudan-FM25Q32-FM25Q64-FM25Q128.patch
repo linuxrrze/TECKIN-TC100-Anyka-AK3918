@@ -1,0 +1,92 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: linuxrrze <linuxrrze@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 18:17:14 +0100
+Subject: [PATCH] mtd: spi-nor: add the Fudan FM25Q32 / FM25Q64 / FM25Q128
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ drivers/mtd/spi-nor/Makefile |  1 +
+ drivers/mtd/spi-nor/core.c   |  1 +
+ drivers/mtd/spi-nor/core.h   |  1 +
+ drivers/mtd/spi-nor/fudan.c  | 36 ++++++++++++++++++++++++++++++++++++
+ 4 files changed, 39 insertions(+)
+ create mode 100644 drivers/mtd/spi-nor/fudan.c
+
+diff --git a/drivers/mtd/spi-nor/Makefile b/drivers/mtd/spi-nor/Makefile
+index 5dd9c35..7ab2757 100644
+--- a/drivers/mtd/spi-nor/Makefile
++++ b/drivers/mtd/spi-nor/Makefile
+@@ -14,6 +14,7 @@ spi-nor-objs			+= spansion.o
+ spi-nor-objs			+= sst.o
+ spi-nor-objs			+= winbond.o
+ spi-nor-objs			+= xmc.o
++spi-nor-objs			+= fudan.o
+ spi-nor-$(CONFIG_DEBUG_FS)	+= debugfs.o
+ obj-$(CONFIG_MTD_SPI_NOR)	+= spi-nor.o
+ 
+diff --git a/drivers/mtd/spi-nor/core.c b/drivers/mtd/spi-nor/core.c
+index 512d0e4..6db5c05 100644
+--- a/drivers/mtd/spi-nor/core.c
++++ b/drivers/mtd/spi-nor/core.c
+@@ -1963,6 +1963,7 @@ static const struct spi_nor_manufacturer *manufacturers[] = {
+ 	&spi_nor_sst,
+ 	&spi_nor_winbond,
+ 	&spi_nor_xmc,
++	&spi_nor_fudan,
+ };
+ 
+ static const struct flash_info spi_nor_generic_flash = {
+diff --git a/drivers/mtd/spi-nor/core.h b/drivers/mtd/spi-nor/core.h
+index e838c40..5f3d1ac 100644
+--- a/drivers/mtd/spi-nor/core.h
++++ b/drivers/mtd/spi-nor/core.h
+@@ -604,6 +604,7 @@ extern const struct spi_nor_manufacturer spi_nor_spansion;
+ extern const struct spi_nor_manufacturer spi_nor_sst;
+ extern const struct spi_nor_manufacturer spi_nor_winbond;
+ extern const struct spi_nor_manufacturer spi_nor_xmc;
++extern const struct spi_nor_manufacturer spi_nor_fudan;
+ 
+ extern const struct attribute_group *spi_nor_sysfs_groups[];
+ 
+diff --git a/drivers/mtd/spi-nor/fudan.c b/drivers/mtd/spi-nor/fudan.c
+new file mode 100644
+index 0000000..092213b
+--- /dev/null
++++ b/drivers/mtd/spi-nor/fudan.c
+@@ -0,0 +1,36 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * Fudan Micro FM25Q series SPI NOR flash
++ * (GWell/Yoosee AK3918EV300 camera boards carry an FM25Q64)
++ */
++
++#include <linux/mtd/spi-nor.h>
++
++#include "core.h"
++
++static const struct flash_info fudan_nor_parts[] = {
++	{
++		.id = SNOR_ID(0xa1, 0x40, 0x16),
++		.name = "FM25Q32",
++		.size = SZ_4M,
++		.no_sfdp_flags = SECT_4K | SPI_NOR_DUAL_READ | SPI_NOR_QUAD_READ,
++	},
++	{
++		.id = SNOR_ID(0xa1, 0x40, 0x17),
++		.name = "FM25Q64",
++		.size = SZ_8M,
++		.no_sfdp_flags = SECT_4K | SPI_NOR_DUAL_READ | SPI_NOR_QUAD_READ,
++	},
++	{
++		.id = SNOR_ID(0xa1, 0x40, 0x18),
++		.name = "FM25Q128",
++		.size = SZ_16M,
++		.no_sfdp_flags = SECT_4K | SPI_NOR_DUAL_READ | SPI_NOR_QUAD_READ,
++	},
++};
++
++const struct spi_nor_manufacturer spi_nor_fudan = {
++	.name = "fudan",
++	.parts = fudan_nor_parts,
++	.nparts = ARRAY_SIZE(fudan_nor_parts),
++};

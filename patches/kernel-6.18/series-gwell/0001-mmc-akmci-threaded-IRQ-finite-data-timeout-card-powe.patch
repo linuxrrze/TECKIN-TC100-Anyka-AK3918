@@ -1,0 +1,911 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: linuxrrze <linuxrrze@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 18:17:13 +0100
+Subject: [PATCH] mmc: akmci: threaded IRQ, finite data timeout, card power
+ through gpiolib
+
+Read pre-arm and whole-segment L2 arm, additive clock divider, and a data
+timeout taken from the MMC core (about 1 s to 4 s) instead of 0xffffffff.
+The card rail is an optional power-gpios of the mmc node, switched through
+gpiolib: a raw register write bypassed the gpio-mmio shadow, so the next
+write to any pin of the bank cut the card's power. Without power-gpios the
+rail is left alone.
+
+Confirmed on hardware with Linux 6.6; 6.18 is build-tested only.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ drivers/mmc/host/akmci-core.c | 640 +++++++++++++++++++++++++++++++---
+ drivers/mmc/host/akmci-of.c   |  12 +-
+ 2 files changed, 605 insertions(+), 47 deletions(-)
+
+diff --git a/drivers/mmc/host/akmci-core.c b/drivers/mmc/host/akmci-core.c
+index cb3a079..2941327 100644
+--- a/drivers/mmc/host/akmci-core.c
++++ b/drivers/mmc/host/akmci-core.c
+@@ -16,16 +16,19 @@
+ #include <linux/delay.h>
+ #include <linux/device.h>
+ #include <linux/dma-mapping.h>
++#include <linux/gpio/consumer.h>
+ #include <linux/err.h>
+ #include <linux/highmem.h>
+ #include <linux/interrupt.h>
+ #include <linux/io.h>
+ #include <linux/kernel.h>
++#include <linux/math64.h>
+ #include <linux/mmc/host.h>
+ #include <linux/ratelimit.h>
+ #include <linux/scatterlist.h>
+ #include <linux/spinlock.h>
+ #include <linux/timer.h>
++#include <linux/ktime.h>
+ 
+ #include <asm/cacheflush.h>
+ 
+@@ -33,6 +36,142 @@
+ 
+ #define BOTH_DIR	(MMC_DATA_WRITE | MMC_DATA_READ)
+ 
++/*
++ * Data-phase hardware timeout, in card-clock cycles, written to DATATIMER.
++ *
++ * The in-tree akmci.h defines TRANS_DATA_TIMEOUT as 0xffffffff (effectively
++ * "never"), which is WRONG: when the card ACKs CMD17 but then never drives the
++ * data block (an intermittent card-busy / start-bit-missing condition seen on
++ * this 1-bit board under heavy CMA/video load - C81 dump: RXACTIVE=1,
++ * DATACNT=512 unchanged, DATAEND never set), the MCI DPSM waits forever and the
++ * only backstop is the 5 s software request watchdog -> a visible 5 s freeze.
++ *
++ * The VENDOR akmci.h uses 0x17D7840 (== "1s 25M", i.e. ~1 s at 25 MHz). A finite
++ * timer lets the hardware raise DATATIMEOUT in ~1 s; our data IRQ already masks
++ * DATATIMEOUT, so the transfer errors out and the mmc core retries the single
++ * block (we cap max_blk_count=1), turning a 5 s stall into a sub-second blip.
++ * The GPIO42 power-cycle recovery (akmci_set_ios) remains the deeper backstop.
++ *
++ * Defined here in the copied source-of-truth file (akmci-core-66.c IS in
++ * build_image.sh's copy list) rather than editing the in-tree akmci.h, which is
++ * NOT copied and would hit the stale-object trap (cf. the C76 bus-width bug).
++ * ~1.04 s at our 24 MHz bus; margin over a single 512 B block (~170 us) is huge.
++ */
++#undef  TRANS_DATA_TIMEOUT
++#define TRANS_DATA_TIMEOUT	0x17D7840	/* vendor value: ~1 s @ 25 MHz */
++
++/*
++ * C94: honour the timeout the MMC core asks for instead of one fixed value.
++ * The core gives an SD card 100 ms for a read but 3 s for a WRITE
++ * (mmc_set_data_timeout(): cards routinely hold DAT0 busy for longer than a
++ * second while programming), so the fixed ~1 s above could expire on a write
++ * the card was still legitimately finishing. The vendor ~1 s stays as the floor
++ * (reads are unchanged), and the ceiling keeps the hardware timer inside the
++ * 5 s software request watchdog. Still finite: never 0xffffffff.
++ */
++#define AKMCI_DATA_TIMEOUT_MAX_MS	4000
++
++static u32 akmci_data_timeout(struct akmci_host *host, struct mmc_data *data)
++{
++	u64 clks = (u64)data->timeout_ns * host->bus_clock;
++	u64 max = (u64)host->bus_clock * AKMCI_DATA_TIMEOUT_MAX_MS;
++
++	do_div(clks, NSEC_PER_SEC);
++	clks += data->timeout_clks;
++	do_div(max, MSEC_PER_SEC);
++
++	if (max < TRANS_DATA_TIMEOUT)
++		max = TRANS_DATA_TIMEOUT;
++	if (clks > max)
++		clks = max;
++	if (clks < TRANS_DATA_TIMEOUT)
++		clks = TRANS_DATA_TIMEOUT;
++
++	return (u32)clks;
++}
++
++/*
++ * C94 error-path diagnostic: when the request was issued, so a data error can
++ * say how long the controller waited. One host on this board, hence a static
++ * (akmci.h is deliberately left untouched -- stale-object trap).
++ */
++static ktime_t g_req_start;
++
++/*
++ * C95 diagnostics (error path / once per card init only).
++ * - how long the bus sat idle before the failing request and how many data
++ *   requests succeeded since the previous error: tells "first I/O after a
++ *   pause" apart from "any I/O while X is happening";
++ * - the L2 and system-control state at the moment of a data timeout;
++ * - a one-line summary of each ACMD41 power-up poll (count, duration, longest
++ *   gap between polls) for the "card never left busy state" failure.
++ */
++extern void __iomem *ak_l2ctrl_base;
++extern void __iomem *ak_sysctrl_base;
++static void __iomem *g_tf_power;		/* read-only: diagnostics */
++static struct gpio_desc *g_pwr_gpio;	/* C96: the rail switch, via gpiolib */
++
++static ktime_t g_last_done;
++static s64 g_idle_ms;
++static unsigned int g_ok_since_err;
++
++static struct {
++	unsigned int polls;
++	ktime_t first, last;
++	s64 max_gap_ms;
++	u32 arg, ocr;
++} g_a41;
++
++static void akmci_a41_track(struct akmci_host *host, struct mmc_command *cmd)
++{
++	ktime_t now;
++
++	if (cmd->opcode == 41 && cmd->arg) {
++		now = ktime_get();
++		if (g_a41.polls == 0) {
++			g_a41.first = now;
++			g_a41.max_gap_ms = 0;
++		} else {
++			s64 gap = ktime_ms_delta(now, g_a41.last);
++
++			if (gap > g_a41.max_gap_ms)
++				g_a41.max_gap_ms = gap;
++		}
++		g_a41.last = now;
++		g_a41.polls++;
++		g_a41.arg = cmd->arg;
++		g_a41.ocr = cmd->resp[0];
++	} else if (g_a41.polls && cmd->opcode != 55) {
++		dev_info(host->dev,
++			 "acmd41: %u polls over %lld ms, longest gap %lld ms, arg %08x, last ocr %08x (%s), bus %lu Hz\n",
++			 g_a41.polls,
++			 ktime_ms_delta(g_a41.last, g_a41.first),
++			 g_a41.max_gap_ms, g_a41.arg, g_a41.ocr,
++			 (g_a41.ocr & 0x80000000) ? "ready" : "still busy",
++			 host->bus_clock);
++		g_a41.polls = 0;
++	}
++}
++
++/*
++ * Data-phase IRQ masks, split by transfer path (C84 multi-block rewrite).
++ *
++ * DMA path (block-aligned, dma_mapped): the WHOLE segment is armed in one
++ * l2_combuf_dma that auto-cycles the 512B common buffer through every block, so
++ * the driver takes exactly ONE data interrupt at DATAEND (plus the error bits) -
++ * matching the vendor (DATAEND|DATACRCFAIL|DATATIMEOUT) and never re-arming or
++ * waiting per block in hard IRQ. This is what makes CMD18/CMD25 multi-block work
++ * and restores throughput (the C78 single-block cap is lifted below).
++ *
++ * CPU path (short control transfers, blksz < 512, not DMA-mapped - SCR, SD
++ * status, SWITCH): the block lands in the buffer and the CPU copies it out, so it
++ * still needs DATABLOCKEND. AKMCI_DATAIRQ_CPU is the exact old MCI_DATAIRQMASKS,
++ * so that proven path is unchanged.
++ */
++#define AKMCI_DATAIRQ_DMA	(MCI_DATAENDMASK | MCI_DATACRCFAILMASK |	\
++				 MCI_DATATIMEOUTMASK)
++#define AKMCI_DATAIRQ_CPU	(AKMCI_DATAIRQ_DMA | MCI_DATABLOCKENDMASK)
++
+ static const char *const akmci_xfer_desc[] = {
+ 	[AKMCI_XFER_DMA] = "l2dma",
+ 	[AKMCI_XFER_PIO] = "l2pio",
+@@ -61,9 +200,19 @@ static void akmci_disable_imask(struct akmci_host *host, u32 imask)
+ static void akmci_clear_imask(struct akmci_host *host)
+ {
+ 	u32 mask = readl(host->base + MCI_MASK_REG);
+-
+-	/* The SDIO interrupt is not part of a request and must survive. */
+-	writel(mask & MCI_SDIOINTMASK, host->base + MCI_MASK_REG);
++	u32 keep = (host->cfg.dev_kind == AKMCI_DEV_SDIO) ? MCI_SDIOINTMASK : 0;
++
++	/* Keep the SDIO interrupt unmasked ONLY for a real SDIO card. For a
++	 * plain SD/MMC host it must stay masked: this controller shares the
++	 * SDIO-INT source with DAT1, and when the SDIO pad is not configured
++	 * (SHAREPIN_CON1 bit28, which nothing sets once the vendor's SDIO group
++	 * is not applied) the source floats and the controller asserts SDIO-INT
++	 * forever. The MMC core cannot quiesce it -- our enable_sdio_irq() is a
++	 * no-op for a non-SDIO host -- so IRQ 4 storms and livelocks the CPU
++	 * right after boot, before /init runs (observed: boot stops dead at
++	 * "Freeing initrd memory", no console, no panic). Masking it here is the
++	 * fix and is correct: WiFi is USB, nothing on this SoC uses SDIO. */
++	writel(mask & keep, host->base + MCI_MASK_REG);
+ }
+ 
+ /*
+@@ -124,8 +273,11 @@ static int akmci_l2_wait(struct akmci_host *host)
+ }
+ 
+ /*
+- * Hand the next chunk to the L2 buffer. One chunk is at most one block, which
+- * is what the controller consumes between DATABLOCKEND interrupts.
++ * Hand the data to the L2 buffer. DMA path (whole-segment, C84): arm the entire
++ * remaining segment in one l2_combuf_dma - the L2 engine auto-cycles its 512B
++ * buffer through every block and signals done once, so there is no per-block
++ * re-arm. CPU path: one small control (sub)block at a time, drained in the IRQ.
++ * With max_segs == 1 the segment is the whole request, so this arms it in one go.
+  */
+ static int akmci_l2xfer(struct akmci_host *host)
+ {
+@@ -153,7 +305,12 @@ static int akmci_l2xfer(struct akmci_host *host)
+ 	}
+ 
+ 	sg_remain = host->sg_ptr->length - host->sg_off;
+-	xferlen = min3(sg_remain, (unsigned int)data->blksz, host->size);
++	if (host->dma_mapped)
++		/* DMA: arm the whole remaining segment (auto-cycled by the L2). */
++		xferlen = min(sg_remain, host->size);
++	else
++		/* CPU: one block at a time, copied out of the buffer per IRQ. */
++		xferlen = min3(sg_remain, (unsigned int)data->blksz, host->size);
+ 	if (xferlen == 0)
+ 		return -EIO;
+ 
+@@ -228,6 +385,12 @@ static void akmci_request_end(struct akmci_host *host, struct mmc_request *mrq)
+ 	host->mrq = NULL;
+ 	host->cmd = NULL;
+ 
++	if (mrq->data) {
++		g_last_done = ktime_get();
++		if (host->data_err_flag == 0 && mrq->data->error == 0)
++			g_ok_since_err++;
++	}
++
+ 	if (host->data_err_flag > 0) {
+ 		host->l2->reset(host);
+ 
+@@ -333,7 +496,7 @@ static int akmci_start_data(struct akmci_host *host, struct mmc_data *data)
+ 		host->dma_mapped = 1;
+ 	}
+ 
+-	writel(TRANS_DATA_TIMEOUT, host->base + MCI_DATATIMER_REG);
++	writel(akmci_data_timeout(host, data), host->base + MCI_DATATIMER_REG);
+ 	writel(host->size, host->base + MCI_DATALENGTH_REG);
+ 
+ 	dmacon = MCI_DMA_BUFEN | MCI_DMA_SIZE(MCI_L2FIFO_SIZE / 4);
+@@ -341,7 +504,8 @@ static int akmci_start_data(struct akmci_host *host, struct mmc_data *data)
+ 		dmacon |= MCI_DMA_EN;
+ 	writel(dmacon, host->base + MCI_DMACTRL_REG);
+ 
+-	akmci_enable_imask(host, MCI_DATAIRQMASKS);
++	akmci_enable_imask(host, host->dma_mapped ? AKMCI_DATAIRQ_DMA
++						  : AKMCI_DATAIRQ_CPU);
+ 
+ 	datactrl = MCI_DPSM_ENABLE;
+ 
+@@ -368,7 +532,23 @@ static int akmci_start_data(struct akmci_host *host, struct mmc_data *data)
+ 
+ 	writel(datactrl, host->base + MCI_DATACTRL_REG);
+ 
+-	if (data->flags & MMC_DATA_WRITE) {
++	/*
++	 * Pre-arm the L2 transfer before the command is issued (C84: the whole
++	 * segment for the DMA path, one combuf DMA that auto-cycles the buffer). For
++	 * writes the buffer must be filled before the card clocks it out; for
++	 * DMA-mode reads the BUF2MEM combuf DMA must already be draining when the
++	 * card streams its first block into the one-block (512B) L2 FIFO. The stock 3.4
++	 * akmci_request() arms the read L2 transfer *before* akmci_start_command()
++	 * for exactly this reason (guarded there by USED_DMA/USED_DMA_CPU). Our port
++	 * armed read DMA only on the first DATABLOCKEND IRQ -- after the block had
++	 * already arrived with nowhere to drain -- so the buffer handshake stalled
++	 * and the controller raised DATACRCFAIL with nothing transferred ("N of N
++	 * bytes left"): every data read failed in both 1-bit and 4-bit, at any
++	 * clock/speed. CPU-mode reads (short/unaligned, not dma_mapped) are still
++	 * drained from the buffer in the IRQ once the block is ready, which is
++	 * correct for them and matches the stock USED_CPU path.
++	 */
++	if ((data->flags & MMC_DATA_WRITE) || host->dma_mapped) {
+ 		if (akmci_l2xfer(host)) {
+ 			akmci_stop_data(host);
+ 			return -EIO;
+@@ -383,6 +563,9 @@ static void akmci_start_command(struct akmci_host *host,
+ {
+ 	unsigned int ccon;
+ 
++	dev_dbg(host->dev, "cmd %u arg %08x flags %x\n",
++		 cmd->opcode, cmd->arg, cmd->flags);
++
+ 	writel(cmd->arg, host->base + MCI_ARGUMENT_REG);
+ 	akmci_enable_imask(host, MCI_CMDIRQMASKS);
+ 
+@@ -396,6 +579,11 @@ static void akmci_start_command(struct akmci_host *host,
+ 	if (cmd->data)
+ 		ccon |= MCI_CPSM_WITHDATA;
+ 
++	/* Stock 3.4 akmci_start_command: 512-clock command timeout window.
++	 * Without it the controller raises RESPTIMEOUT before the card can
++	 * answer and every response-bearing command fails. */
++	ccon |= 1 << 12;
++
+ 	host->cmd = cmd;
+ 
+ 	writel(ccon, host->base + MCI_COMMAND_REG);
+@@ -418,6 +606,60 @@ static u8 akmci_probe_l2(struct akmci_host *host)
+ 	return host->l2->buf_status(host);
+ }
+ 
++/*
++ * C94: what the hardware saw when a data phase failed. Error path only (and
++ * rate-limited), so it adds no latency to a working transfer.
++ *
++ * "N of M bytes left" in akmci_report_data_err() is NOT a progress count for
++ * the DMA path: host->size is consumed when the L2 transfer is ARMED, before a
++ * single byte moves, so it always reads 0 there. The numbers that tell the
++ * causes apart are these:
++ *   datacnt  bytes the controller still expected. == the request size: not one
++ *            byte arrived (card never drove DAT0 / start bit lost). Smaller:
++ *            the stream broke part-way (L2 drain or clock).
++ *   r1       the card's answer to the data command: bits 12:9 are its state
++ *            (4 = tran is the only state a read/write may start from), bits
++ *            31:19 its error flags.
++ *   l2       64-byte shots still sitting in the L2 buffer (0 = drained).
++ *   ms       time from issuing the command to this error.
++ */
++static void akmci_data_err_diag(struct akmci_host *host, struct mmc_data *data,
++				u32 status)
++{
++	struct mmc_command *cmd = data->mrq ? data->mrq->cmd : NULL;
++
++	akmci_err_ratelimited(host->dev,
++		"data err diag: cmd %u arg %08x r1 %08x status %08x datacnt %u/%u timer %08x l2 %u after %lld ms\n",
++		cmd ? cmd->opcode : 0, cmd ? cmd->arg : 0,
++		cmd ? cmd->resp[0] : 0, status,
++		readl(host->base + MCI_DATACNT_REG),
++		data->blksz * data->blocks,
++		readl(host->base + MCI_DATATIMER_REG),
++		akmci_probe_l2(host),
++		ktime_ms_delta(ktime_get(), g_req_start));
++
++	/* Second line: controller, L2, system-control and pad state. */
++	akmci_err_ratelimited(host->dev,
++		"data err regs: clk %08x cmd %08x dctl %08x dma %08x mask %08x | l2 req %08x con %08x asg %08x %08x st %08x | sys gate %08x rst %08x con4 %08x ppd4 %08x | gpio1 lvl %08x | idle %lld ms, %u ok since last err\n",
++		readl(host->base + MCI_CLK_REG),
++		readl(host->base + MCI_COMMAND_REG),
++		readl(host->base + MCI_DATACTRL_REG),
++		readl(host->base + MCI_DMACTRL_REG),
++		readl(host->base + MCI_MASK_REG),
++		ak_l2ctrl_base ? readl(ak_l2ctrl_base + 0x80) : 0,
++		ak_l2ctrl_base ? readl(ak_l2ctrl_base + 0x88) : 0,
++		ak_l2ctrl_base ? readl(ak_l2ctrl_base + 0x90) : 0,
++		ak_l2ctrl_base ? readl(ak_l2ctrl_base + 0x94) : 0,
++		ak_l2ctrl_base ? readl(ak_l2ctrl_base + 0xa0) : 0,
++		ak_sysctrl_base ? readl(ak_sysctrl_base + 0x1c) : 0,
++		ak_sysctrl_base ? readl(ak_sysctrl_base + 0x20) : 0,
++		ak_sysctrl_base ? readl(ak_sysctrl_base + 0xdc) : 0,
++		ak_sysctrl_base ? readl(ak_sysctrl_base + 0xe0) : 0,
++		g_tf_power ? readl(g_tf_power + 0x1c) : 0,
++		g_idle_ms, g_ok_since_err);
++	g_ok_since_err = 0;
++}
++
+ int akmci_probe_format(struct akmci_host *host, char *buf, size_t len)
+ {
+ 	struct akmci_probe *p = &host->probe;
+@@ -435,26 +677,54 @@ int akmci_probe_format(struct akmci_host *host, char *buf, size_t len)
+ 			p->rd_end_dirty, p->rd_end_max);
+ }
+ 
++/*
++ * Upper bound on how long the data IRQ may stay in the in-IRQ poll-drain below,
++ * in nanoseconds. This runs in hard-IRQ context (local IRQs off), so it is also
++ * the ceiling on how long other interrupts -- notably the rdawfmac USB Wi-Fi --
++ * are held off, so it is kept modest: enough to drain a burst and ride out the
++ * ordinary IRQ-latency of other drivers, without starving USB. Raise it for more
++ * SD read throughput, lower it if USB Wi-Fi stutters; 0 reverts to one block per
++ * interrupt (the original behaviour).
++ */
++#define MCI_IRQ_DRAIN_NS	500000
++
+ static void akmci_data_irq(struct akmci_host *host, struct mmc_data *data,
+ 			   unsigned int status)
+ {
+ 	const unsigned int hw = status;
+ 
+-	if (status & MCI_DATABLOCKEND) {
+-		u32 cnt = readl(host->base + MCI_DATACNT_REG);
++	/*
++	 * CPU PATH ONLY (C84). Short control transfers (blksz < 512, not
++	 * DMA-mapped: SCR, SD status, SWITCH) land one block in the 512B buffer and
++	 * are copied out here, re-arming the next (sub)block and briefly polling the
++	 * read-to-clear status, bounded by MCI_IRQ_DRAIN_NS. The DMA path does NOT
++	 * enter here: its whole segment is armed in one L2 combuf DMA that
++	 * auto-cycles the buffer, DATABLOCKEND is not even unmasked for it, and it
++	 * finalises once at DATAEND below (the per-block L2 wait must never run for a
++	 * whole multi-block transfer inside the hard IRQ). dma_mapped guards it even
++	 * though DATABLOCKEND can still be latched in the status word read at DATAEND.
++	 */
++	if (!host->dma_mapped && (status & MCI_DATABLOCKEND)) {
++		ktime_t deadline = ktime_add_ns(ktime_get(), MCI_IRQ_DRAIN_NS);
++
++		for (;;) {
++			u32 cnt = readl(host->base + MCI_DATACNT_REG);
+ 
+-		host->probe.blockend++;
+-		if (hw & (MCI_TXACTIVE | MCI_RXACTIVE))
+-			host->probe.blockend_active++;
+-		if (data->blksz && (cnt % data->blksz) != 0)
+-			host->probe.cnt_midblock++;
++			host->probe.blockend++;
++			if (status & (MCI_TXACTIVE | MCI_RXACTIVE))
++				host->probe.blockend_active++;
++			if (data->blksz && (cnt % data->blksz) != 0)
++				host->probe.cnt_midblock++;
++
++			if (akmci_l2_wait(host)) {
++				data->error = -EIO;
++				akmci_report_data_err(host, data,
++						      "l2 transfer stalled");
++				status |= MCI_DATAEND;
++				host->data_err_flag = 1;
++				break;
++			}
+ 
+-		if (akmci_l2_wait(host)) {
+-			data->error = -EIO;
+-			akmci_report_data_err(host, data, "l2 transfer stalled");
+-			status |= MCI_DATAEND;
+-			host->data_err_flag = 1;
+-		} else {
+ 			if (data->flags & MMC_DATA_WRITE) {
+ 				u8 occ = akmci_probe_l2(host);
+ 
+@@ -463,10 +733,8 @@ static void akmci_data_irq(struct akmci_host *host, struct mmc_data *data,
+ 					if (occ > host->probe.wr_dirty_max)
+ 						host->probe.wr_dirty_max = occ;
+ 				}
+-			}
+-
+-			if (data->flags & MMC_DATA_WRITE)
+ 				host->l2->clr_status(host);
++			}
+ 
+ 			if (host->size > 0 && akmci_l2xfer(host)) {
+ 				data->error = -EIO;
+@@ -474,7 +742,58 @@ static void akmci_data_irq(struct akmci_host *host, struct mmc_data *data,
+ 						      "scatterlist exhausted");
+ 				status |= MCI_DATAEND;
+ 				host->data_err_flag = 1;
++				break;
+ 			}
++
++			/*
++			 * All data handed to the L2 engine. Wait for DATAEND in
++			 * THIS interrupt instead of depending on a separate DATAEND
++			 * IRQ: a pre-armed single-block read already has size == 0 on
++			 * the first DATABLOCKEND, and the follow-up DATAEND interrupt
++			 * can be lost to the read-to-clear status race under load,
++			 * leaving the request to time out ("cmd 17, 0 bytes left") and
++			 * the card wedged busy (C78). Bounded by the same drain
++			 * deadline; if DATAEND does not arrive in budget we fall
++			 * through and a later interrupt still finalises.
++			 */
++			if (host->size == 0) {
++				while (!(status & (MCI_DATAEND | MCI_DATACRCFAIL |
++						   MCI_DATATIMEOUT |
++						   MCI_STARTBIT_ERR)) &&
++				       ktime_before(ktime_get(), deadline))
++					status = readl(host->base + MCI_STATUS_REG);
++				if (host->data == NULL)
++					status &= ~MCI_DATAIRQSTATUS;
++				break;
++			}
++			if (status & MCI_DATAEND)
++				break;
++
++			/*
++			 * Poll for the next event. Each readl of MCI_STATUS is
++			 * read-to-clear, so act on the first word that shows a
++			 * block/end/error bit -- never re-read before handling it.
++			 */
++			do {
++				status = readl(host->base + MCI_STATUS_REG);
++			} while (!(status & (MCI_DATABLOCKEND | MCI_DATAEND |
++					     MCI_DATACRCFAIL | MCI_DATATIMEOUT |
++					     MCI_STARTBIT_ERR)) &&
++				 ktime_before(ktime_get(), deadline));
++
++			if (host->data == NULL)
++				status &= ~MCI_DATAIRQSTATUS;
++
++			/*
++			 * Stop draining when no further block is ready within budget,
++			 * or the controller flagged an error -- the handlers below act
++			 * on the final status. Note: do NOT break on DATAEND here; a
++			 * block coalesced with DATAEND must still loop back and drain.
++			 */
++			if (!(status & MCI_DATABLOCKEND) ||
++			    (status & (MCI_DATACRCFAIL | MCI_DATATIMEOUT |
++				       MCI_STARTBIT_ERR)))
++				break;
+ 		}
+ 	}
+ 
+@@ -489,6 +808,7 @@ static void akmci_data_irq(struct akmci_host *host, struct mmc_data *data,
+ 			data->error = -EIO;
+ 			akmci_report_data_err(host, data, "start bit error");
+ 		}
++		akmci_data_err_diag(host, data, hw);
+ 
+ 		status |= MCI_DATAEND;
+ 		host->data_err_flag = 1;
+@@ -534,6 +854,17 @@ static void akmci_data_irq(struct akmci_host *host, struct mmc_data *data,
+ static void akmci_cmd_irq(struct akmci_host *host, struct mmc_command *cmd,
+ 			  unsigned int status)
+ {
++	/* CMDSENT only means the command left the controller; it ends a
++	 * request only when no response is expected. Response-bearing
++	 * commands must wait for RESPEND/RESPTIMEOUT: completing on CMDSENT
++	 * reads the response registers before the card answered, which made
++	 * every enumeration step fail silently. */
++	if (cmd->flags & MMC_RSP_PRESENT) {
++		if ((status & MCI_CMDSENT) &&
++		    !(status & (MCI_RESPEND | MCI_RESPCRCFAIL | MCI_RESPTIMEOUT)))
++			return;
++	}
++
+ 	host->cmd = NULL;
+ 
+ 	cmd->resp[0] = readl(host->base + MCI_RESPONSE0_REG);
+@@ -541,6 +872,11 @@ static void akmci_cmd_irq(struct akmci_host *host, struct mmc_command *cmd,
+ 	cmd->resp[2] = readl(host->base + MCI_RESPONSE2_REG);
+ 	cmd->resp[3] = readl(host->base + MCI_RESPONSE3_REG);
+ 
++	dev_dbg(host->dev, "cmd %u done: status %x resp %08x\n",
++		 cmd->opcode, status, cmd->resp[0]);
++
++	akmci_a41_track(host, cmd);
++
+ 	if (status & MCI_RESPTIMEOUT)
+ 		cmd->error = -ETIMEDOUT;
+ 	else if ((status & MCI_RESPCRCFAIL) && (cmd->flags & MMC_RSP_CRC))
+@@ -574,19 +910,34 @@ static void akmci_cmd_irq(struct akmci_host *host, struct mmc_command *cmd,
+  * complete a request while its pages were still being transferred; the data
+  * bits are therefore dropped whenever they cannot belong to the live data
+  * phase.
++ *
++ * C93: this handler now runs as a THREADED IRQ (request_threaded_irq with a
++ * NULL primary and IRQF_ONESHOT -- see akmci-of.c). It therefore runs in a
++ * kthread, not hard-IRQ context, so the L2 drain busy-wait reached from
++ * akmci_data_irq() no longer holds every other interrupt off. host->lock is
++ * taken with _bh: that keeps hardware interrupts (notably the USB Wi-Fi)
++ * enabled during the drain, while still shutting out the req_timer softirq,
++ * which also takes host->lock (a plain spin_lock here could deadlock against
++ * it on this UP part).
+  */
+ irqreturn_t akmci_irq(int irq, void *dev_id)
+ {
+ 	struct akmci_host *host = dev_id;
+ 	u32 status;
+ 
+-	spin_lock(&host->lock);
++	spin_lock_bh(&host->lock);
+ 
+ 	status = readl(host->base + MCI_STATUS_REG);
+ 
+ 	if (status & MCI_SDIOINT) {
+-		mmc_signal_sdio_irq(host->mmc);
+-		status |= readl(host->base + MCI_STATUS_REG);
++		if (host->cfg.dev_kind == AKMCI_DEV_SDIO) {
++			mmc_signal_sdio_irq(host->mmc);
++			status |= readl(host->base + MCI_STATUS_REG);
++		} else {
++			/* Spurious on a non-SDIO host (floating SDIO-INT pad):
++			 * mask it on the spot so it cannot re-fire and storm. */
++			akmci_disable_imask(host, MCI_SDIOINTMASK);
++		}
+ 	}
+ 
+ 	if (host->data == NULL)
+@@ -604,7 +955,7 @@ irqreturn_t akmci_irq(int irq, void *dev_id)
+ 	if ((status & MCI_DATAIRQSTATUS) && host->data)
+ 		akmci_data_irq(host, host->data, status);
+ 
+-	spin_unlock(&host->lock);
++	spin_unlock_bh(&host->lock);
+ 
+ 	return IRQ_HANDLED;
+ }
+@@ -691,6 +1042,9 @@ static void akmci_request(struct mmc_host *mmc, struct mmc_request *mrq)
+ 	spin_lock_irqsave(&host->lock, flags);
+ 
+ 	host->mrq = mrq;
++	g_req_start = ktime_get();
++	if (mrq->data)
++		g_idle_ms = ktime_ms_delta(g_req_start, g_last_done);
+ 	mod_timer(&host->req_timer, jiffies + MCI_REQ_TIMEOUT);
+ 
+ 	ret = 0;
+@@ -710,15 +1064,29 @@ static void akmci_request(struct mmc_host *mmc, struct mmc_request *mrq)
+ }
+ 
+ /*
+- * The bus clock is asic_clk / ((DIVH + 1) * (DIVL + 1)). The vendor splits the
+- * requested divisor additively, which under-clocks the bus; the split is kept
+- * because it is what this board has been characterised at, and only the
+- * out-of-range cases are clamped.
++ * The AK39 MCI clock divider is ADDITIVE, not multiplicative: the bus clock
++ * high time is (DIVH + 1) asic cycles and the low time is (DIVL + 1), so the
++ * period is (DIVH + 1) + (DIVL + 1) asic cycles and the bus clock is
++ * asic_clk / ((DIVH + 1) + (DIVL + 1)). The vendor driver proves this by its
++ * own splitting (div = asic/clock; div -= 2; h = div/2; l = div - h), which
++ * yields (h+1)+(l+1) == asic/clock.
++ *
++ * An earlier port misread the vendor's stray bus_clock *reporting* line
++ * (which multiplied the halves) as the real relationship and searched for a
++ * multiplicative factor pair. On this SoC asic_clk is only 120 MHz, so that
++ * search produced wildly asymmetric splits -- e.g. DIVH=0 at data rate, a
++ * clock high time of a single 8.3 ns asic cycle -- which violates the card's
++ * minimum clock-high time and makes every data block fail CRC while the card
++ * still enumerates at the (also wrong, but merely too-fast) ID clock.
++ *
++ * Split the divisor evenly for a ~50% duty cycle, matching the vendor. Each
++ * half is an 8-bit field (<= 255), so the period maxes at 512 asic cycles =
++ * asic/512. At 120 MHz that is 234 kHz, still below the 400 kHz ID clock, so
++ * the whole requested range is reachable without clamping in practice.
+  */
+ static void akmci_set_clk(struct akmci_host *host, struct mmc_ios *ios)
+ {
+-	u32 clk, div;
+-	u32 clk_div_h, clk_div_l;
++	u32 clk, div, half, divh, divl;
+ 
+ 	if (ios->clock == 0) {
+ 		clk = readl(host->base + MCI_CLK_REG);
+@@ -734,33 +1102,110 @@ static void akmci_set_clk(struct akmci_host *host, struct mmc_ios *ios)
+ 	clk |= MCI_CLK_ENABLE;
+ 	clk &= ~MCI_CLK_DIV_MASK;
+ 
++	/* div = desired period in asic cycles = (DIVH+1) + (DIVL+1) */
+ 	div = host->asic_clk / ios->clock;
+ 	if (host->asic_clk % ios->clock)
+ 		div += 1;
+-
+ 	if (div < 2)
+ 		div = 2;
+-	div -= 2;
+ 
+-	clk_div_h = div / 2;
+-	clk_div_l = div - clk_div_h;
++	/* Even split: high = half cycles, low = div - half cycles. */
++	half = div / 2;
++	divh = half - 1;
++	divl = div - half - 1;
++	if (divh > 255)
++		divh = 255;
++	if (divl > 255)
++		divl = 255;
+ 
+-	if (clk_div_h > 255)
+-		clk_div_h = 255;
+-	if (clk_div_l > 255)
+-		clk_div_l = 255;
+-
+-	clk |= MMC_CLK_DIVL(clk_div_l) | MMC_CLK_DIVH(clk_div_h);
++	clk |= MMC_CLK_DIVL(divl) | MMC_CLK_DIVH(divh);
+ 	writel(clk, host->base + MCI_CLK_REG);
+ 
+-	host->bus_clock = host->asic_clk / ((clk_div_h + 1) * (clk_div_l + 1));
++	host->bus_clock = host->asic_clk / ((divh + 1) + (divl + 1));
+ 	host->clkreg = clk;
++	dev_dbg(host->dev, "clk: req %u Hz -> bus %u Hz (divh %u + divl %u)\n",
++		 ios->clock, host->bus_clock, divh + 1, divl + 1);
++}
++
++/*
++ * TF-card Vdd switch: GPIO42 = bank1 (0x20170000) bit 10, ACTIVE-LOW (LOW = on,
++ * HIGH = off), per the stock board file. Mapped once at probe and kept mapped so
++ * set_ios can cut and restore the rail. This is what makes the MMC core's power
++ * cycle real: mmc_hw_reset() recovers a stuck SD card by mmc_power_off ->
++ * mmc_power_up, which only reach the card if set_ios drives this rail. Without it
++ * a card wedged busy (the C78/79 hang) can NEVER be reset -- one timeout cascaded
++ * into permanent "card never left busy" / "recovery failed" for the whole log.
++ */
++static unsigned char g_power_mode = 0xff;	/* force the first set_ios to act */
++
++/*
++ * C94: Vdd hold times for a power cycle. The SD spec only counts a power cycle
++ * when Vdd has been below 0.5 V for at least 1 ms, and nothing on this board
++ * discharges the rail actively, so the off time has to cover the decoupling
++ * bleeding down on its own. C81 used 20 ms off / 10 ms on; the vendor driver
++ * holds 500 ms each way. A card that is not fully reset answers every command
++ * but never finishes ACMD41 ("card never left busy state") -- the failure seen
++ * on the first probe of every boot and, in C88/C91/C92, on every attempt.
++ * set_ios runs in process context, so these sleep rather than spin.
++ */
++#define AKMCI_VDD_OFF_MS	300
++#define AKMCI_VDD_ON_MS		100
++
++/*
++ * C96: the rail is switched through gpiolib, NOT by writing the bank's output
++ * register behind its back. gpio-mmio keeps a shadow of that register and
++ * writes the WHOLE shadow back on every set of any line in the bank. The raw
++ * write used until C95 never reached the shadow, where bit 10 stayed HIGH
++ * (= rail off, left there by the old sd-power-hog), so the next gpiolib write to
++ * bank 1 -- the red LED at boot, the sensor reset pulse at stream start, the
++ * speaker amp -- silently cut the card's Vdd. The card, fed through the pull-ups
++ * on CMD/DAT, kept answering commands but never finished ACMD41 and never sent
++ * a data block: the "card never left busy state" of every boot and the read
++ * timeouts after video start (C95: gpio1 level bit 10 high at both timeouts).
++ * "power-gpios" in the DT is ACTIVE_LOW, so logical 1 = pin low = rail on.
++ */
++static void akmci_card_power(bool on)
++{
++	if (g_pwr_gpio)
++		gpiod_set_value(g_pwr_gpio, on);
+ }
+ 
+ static void akmci_set_ios(struct mmc_host *mmc, struct mmc_ios *ios)
+ {
+ 	struct akmci_host *host = mmc_priv(mmc);
+ 
++	dev_dbg(host->dev, "ios: clock %u -> %u, power %u, width %u\n",
++		 host->bus_clock, ios->clock, ios->power_mode,
++		 1 << ios->bus_width);
++
++	/*
++	 * Honour the power mode so the core can actually power-cycle the card.
++	 * MMC_POWER_OFF cuts Vdd; UP/ON restores it. Acting only on a change
++	 * avoids redundant rail writes on every clock/width set_ios.
++	 */
++	if (ios->power_mode != g_power_mode) {
++		bool was_off = g_power_mode == MMC_POWER_OFF;
++
++		g_power_mode = ios->power_mode;
++		if (ios->power_mode == MMC_POWER_OFF) {
++			akmci_card_power(false);
++			msleep(AKMCI_VDD_OFF_MS);	/* let Vdd really discharge */
++		} else if (was_off) {
++			/* OFF -> UP only; UP -> ON must not re-run the settle */
++			akmci_card_power(true);
++			msleep(AKMCI_VDD_ON_MS);	/* settle before clocks/CMD0 */
++		}
++	}
++
++	/*
++	 * One line per actual width change (set_ios runs in process context, and
++	 * the width changes only at card init / on a 4-bit fallback), so it names
++	 * the negotiated bus width without flooding: the trustworthy confirmation
++	 * that the controller is driving 4 data lines (or fell back to 1).
++	 */
++	if (ios->bus_width != host->bus_width)
++		dev_info(host->dev, "bus width -> %u-bit\n", 1 << ios->bus_width);
++
+ 	host->bus_mode = ios->bus_mode;
+ 	host->bus_width = ios->bus_width;
+ 
+@@ -880,6 +1325,15 @@ static void akmci_init_limits(struct akmci_host *host)
+ 
+ 	mmc->max_segs = 1;
+ 	mmc->max_blk_size = MAX_MCI_BLOCK_SIZE;
++	/*
++	 * C84: multi-block restored. The whole segment is armed in one
++	 * l2_combuf_dma (DMA path) and the request finalises once at DATAEND, so
++	 * CMD18/CMD25 no longer stall the hard IRQ per block (which forced the C78
++	 * single-block cap). One segment (max_segs == 1) up to the 16-bit
++	 * DATALENGTH limit: MAX_MCI_BLOCK_COUNT (127) blocks, MAX_MCI_REQ_SIZE
++	 * bytes. The ~1 s hardware DATATIMER (C82) and the 5 s request watchdog
++	 * remain the backstops if a transfer ever stalls.
++	 */
+ 	mmc->max_blk_count = MAX_MCI_BLOCK_COUNT;
+ 	mmc->max_req_size = MAX_MCI_REQ_SIZE;
+ 	mmc->max_seg_size = MAX_MCI_REQ_SIZE;
+@@ -898,6 +1352,100 @@ int akmci_host_add(struct akmci_host *host)
+ 	writel(MCI_ENABLE | MCI_FAIL_TRIGGER, host->base + MCI_CLK_REG);
+ 	akmci_clear_imask(host);
+ 
++	/* TF-card power: GPIO42 = bank1 (gpio@20170004) bit 10, ACTIVE-LOW (LOW = on).
++	 * Confirmed by RE of the stock board file mach-ak3918ev300_jw_f37_v10.c:294:
++	 * pwr_dn = AK_GPIO_OUT_HIGH ("高电平时停用" = HIGH disables); stock powers
++	 * on with ak_gpio_setpin(42, !pwr_dn) = LOW. (Earlier port drove HIGH =
++	 * card OFF, so every command RESPTIMEOUT'd.)
++	 *
++	 * The stock vendor driver powers the card from INSIDE akmci_probe
++	 * ("## MMC Power: GPIO42" / "power on"), guaranteeing Vdd before CMD0.
++	 * Our port used a DT gpio-hog instead, but the hog is applied when the
++	 * gpio1 chip registers, which can happen AFTER akmci has already probed
++	 * and scanned -- and with broken-cd (card detect: always present) there
++	 * is no second scan, so the card stayed unpowered and every command
++	 * timed out (resp 00000000). So the rail is driven from here, before
++	 * mmc_add_host() issues CMD0 (since C96 through gpiolib, see
++	 * akmci_card_power(); the hog is gone from the DT).
++	 *
++	 * Bank1 register map (patch 0009 / gpio-mmio reg-names on gpio1):
++	 *   dirout = 0x20170004 (bit set = output), out = 0x20170010,
++	 *   dat/level = 0x2017001c.  GPIO42 = bit 10 (mask 0x400). */
++	{
++		/*
++		 * C96: claim the switch from the DT (power-gpios, ACTIVE_LOW) and
++		 * start with the rail OFF; the core's mmc_power_up() switches it
++		 * on through akmci_set_ios() before the first CMD0. The raw
++		 * mapping is kept only to print the bank's registers.
++		 */
++		g_pwr_gpio = devm_gpiod_get_optional(host->dev, "power",
++						     GPIOD_OUT_LOW);
++		if (IS_ERR(g_pwr_gpio)) {
++			ret = PTR_ERR(g_pwr_gpio);
++			g_pwr_gpio = NULL;
++			return dev_err_probe(host->dev, ret,
++					     "TF-power power-gpios\n");
++		}
++
++		if (!g_tf_power)
++			g_tf_power = ioremap(0x20170000, 0x24);
++
++		if (!g_pwr_gpio) {
++			pr_warn("akmci: no power-gpios in the DT; the card rail is not switched\n");
++		} else {
++			g_power_mode = MMC_POWER_OFF;
++			msleep(AKMCI_VDD_OFF_MS);
++			if (g_tf_power)
++				pr_info("akmci: TF-power GPIO42 held off %u ms (dirout %08x out %08x level %08x)\n",
++					AKMCI_VDD_OFF_MS,
++					readl(g_tf_power + 0x04),
++					readl(g_tf_power + 0x10),
++					readl(g_tf_power + 0x1c));
++		}
++	}
++
++	/* SD pad mux -- apply the vendor's ePIN_AS_MCI share-pin group, raw.
++	 *
++	 * This is the group the stock akmci_init_sharepin() uses for
++	 * MCI_MODE_MMC_SD (confirmed by RE of the stock driver + ak39-gpio.c
++	 * share_cfg_module[]). It routes GPIO31..36 -- the SD slot's
++	 * CMD/CLK/DAT0-3 -- and, importantly, enables their pull-UPS. The pull-up
++	 * on DAT1 (GPIO32) is what keeps the shared SDIO-INT source from floating:
++	 * ePIN_AS_SDIO (used in an earlier revision) instead pulled GPIO41..46 --
++	 * the WRONG pins -- leaving DAT1 to drift and the controller to assert
++	 * SDIO-INT, which (with the UART hang separately fixed) livelocked the CPU
++	 * right after "Freeing initrd memory". The hang was long misattributed to
++	 * this write; the real console killer was the UART R_ERR IRQ (see
++	 * ak39_uart.c). With MCI pads + pull-ups and GPIO42 driven low (above),
++	 * both SD prerequisites are finally correct together.
++	 *
++	 * ePIN_AS_MCI (SYSCTRL phys 0x08000000):
++	 *   mux:  CON4 (+0xDC) bits 8:6 = 0b111
++	 *   pull: PPD4 (+0xE0) bits 4..9 CLEARED = pull-up on GPIO31..36
++	 *         (pin31->bit4 .. pin36->bit9; CMD/CLK/DAT0-3). */
++	{
++		void __iomem *sc = ioremap(0x08000000, 0x100);
++
++		if (sc) {
++			u32 v;
++
++			v = readl(sc + 0xDC);               /* SHAREPIN_CON4 */
++			v &= ~(0x7u << 6);
++			v |=  (0x7u << 6);                  /* pads -> MCI function */
++			writel(v, sc + 0xDC);
++
++			v = readl(sc + 0xE0);               /* PPU_PPD4 */
++			v &= ~(0x3Fu << 4);                 /* clear = pull-up GPIO31..36 */
++			writel(v, sc + 0xE0);
++
++			pr_info("akmci: MCI sharepin mux applied (CON4 %08x PPD4 %08x)\n",
++				readl(sc + 0xDC), readl(sc + 0xE0));
++			iounmap(sc);
++		} else {
++			pr_warn("akmci: SYSCTRL ioremap failed; SD pads left as-is\n");
++		}
++	}
++
+ 	ret = mmc_add_host(host->mmc);
+ 	if (ret)
+ 		return ret;
+diff --git a/drivers/mmc/host/akmci-of.c b/drivers/mmc/host/akmci-of.c
+index ba1ad1a..24e8c73 100644
+--- a/drivers/mmc/host/akmci-of.c
++++ b/drivers/mmc/host/akmci-of.c
+@@ -281,7 +281,17 @@ static int akmci_of_probe(struct platform_device *pdev)
+ 		goto err_unmap;
+ 	}
+ 
+-	ret = request_irq(ofd->irq_mci, akmci_irq, 0, pdev->name, host);
++	/*
++	 * C93: run akmci_irq() as a THREADED handler (NULL primary, thread_fn =
++	 * akmci_irq, IRQF_ONESHOT). The handler keeps the full in-handler state
++	 * machine, but now in a kthread rather than hard-IRQ context, so the L2
++	 * combuf drain busy-wait no longer runs with every interrupt masked --
++	 * the USB Wi-Fi IRQ is serviced during an SD transfer. IRQF_ONESHOT keeps
++	 * the MCI line masked until the thread returns (required with a NULL
++	 * primary and matches the one-event-at-a-time read-to-clear status model).
++	 */
++	ret = request_threaded_irq(ofd->irq_mci, NULL, akmci_irq,
++				   IRQF_ONESHOT, pdev->name, host);
+ 	if (ret) {
+ 		dev_err(&pdev->dev, "failed to request mci interrupt\n");
+ 		goto err_unmap;

@@ -1,0 +1,374 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: linuxrrze <linuxrrze@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 18:17:14 +0100
+Subject: [PATCH] serial: ak39_uart: keep the L2 receive DMA as the boot loader
+ left it
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ drivers/tty/serial/Kconfig     |   2 +-
+ drivers/tty/serial/ak39_uart.c | 264 +++++++++++++++++++++++++++++++--
+ 2 files changed, 249 insertions(+), 17 deletions(-)
+
+diff --git a/drivers/tty/serial/Kconfig b/drivers/tty/serial/Kconfig
+index efaaa6f..45d60ed 100644
+--- a/drivers/tty/serial/Kconfig
++++ b/drivers/tty/serial/Kconfig
+@@ -7,7 +7,7 @@ menu "Serial drivers"
+ 	depends on HAS_IOMEM
+ 
+ config SERIAL_EARLYCON
+-	bool
++	bool "Enable earlycon support"
+ 	depends on SERIAL_CORE
+ 	help
+ 	  Support for early consoles with the earlycon parameter. This enables
+diff --git a/drivers/tty/serial/ak39_uart.c b/drivers/tty/serial/ak39_uart.c
+index 5e017ce..4f2748b 100644
+--- a/drivers/tty/serial/ak39_uart.c
++++ b/drivers/tty/serial/ak39_uart.c
+@@ -37,17 +37,58 @@
+ #define RX_START		BIT(31)
+ #define RX_RING			128
+ #define RX_POLL_MS		5
++
++/*
++ * C42 diagnostic: gate the L2-DMA *receive* path at the master switch.
++ *
++ * The console never reaches /init on C34..C41 -- it dies the instant
++ * console_on_rootfs() opens /dev/console, i.e. inside ak39_startup().
++ * C40 already proved the CPU RX IRQ is NOT the cause (CONF2=0, irq=0 and it
++ * still hung); C41 ruled out the akmci/SDIO path (MCI mux, 1-bit, GPIO42 low)
++ * and still hung. The only remaining live-hardware side-effect startup has is
++ * enabling the L2-DMA RX engine (SYSCTRL+0x1c bit8/7 clear). u-boot leaves
++ * that engine DISABLED (its console polls the RX register), so not touching it
++ * keeps RX-DMA off exactly as the bootloader left it -- TX/console is wholly
++ * unaffected (ak39_putc is polled and set up in probe). This isolates the hang:
++ *   boots to /init  => the RX-DMA enable at console-open IS the hang.
++ *   still hangs      => the UART is exonerated; look at the mmc/async path.
++ * Set to 1 to restore the stock RX-DMA receive path once the console is back.
++ *
++ * NB: the "restore the SHAREPIN_CON1(0x74)/PPU pad write" idea was dropped --
++ * C19's own probe readback is a no-op on this board (CON1 0200040c->0200040c,
++ * PPU 00000100->00000100: u-boot already drives those pads, identically under
++ * C41), so re-adding it writes values already present and cannot change the
++ * hang. (The in-tree claim that stock never writes 0x74 is itself wrong --
++ * uart_stock.c FUN_c01c293c does SHAREPIN_CON1 |= 0x180 -- but it is moot here.)
++ */
++/* RX via the poll timer needs the L2-DMA RX engine (sysctrl+0x1c bit8) on. */
++#define AK39_UART_RXDMA		1
++/* Set to 1 to trace the RX ring write pointer (ak39_rx_drain) for debugging. */
++#define AK39_UART_RXDBG		0
+ #define BUF_THRESHOLD		0x0c
+ #define CONF1_TX_STA_CLR	BIT(28)
+ #define CONF2_INT_MASK		0x3fe00000
+ #define CONF2_TX_END		BIT(19)
+ #define L2_BUF_STATUS		0x8c
++#define UART_REG_A8		0xa8	/* stock startup writes 0 here (FUN_c0154c18) */
++/*
++ * Stock startup ends with CONF2 = <const> (the RX datapath enables: bits
++ * 21,22,23,28 = RX-threshold / RX-timeout / RX-err / ...). We previously wrote
++ * CONF2=0 to kill the IRQ storm -- but the storm needed a *requested* CPU IRQ
++ * (C34-C39 did request_irq). With request_irq gone (port->irq=0, polled), these
++ * bits enable the receiver to commit bytes into the L2 ring; the UART still
++ * raises irq 20 but it stays masked at the GIC, so no storm. C48 showed the
++ * receiver sees edges (RECVDATA_ERR latched) but the ring write pointer never
++ * advanced -- the missing CONF2 enables are why.
++ */
++#define CONF2_RXEN		0x10e00000
+ 
+ struct ak39_uart {
+ 	struct uart_port port;
+ 	void __iomem *l2ctrl;
+ 	void __iomem *txbuf;
+ 	void __iomem *rxbuf;
++	void __iomem *sysctrl;
+ 	struct timer_list rx_timer;
+ 	unsigned int rx_pos;
+ };
+@@ -93,11 +134,35 @@ static void ak39_start_tx(struct uart_port *port)
+ 		uart_write_wakeup(port);
+ }
+ 
++/*
++ * C85: re-arm the L2-DMA RX datapath after it wedges. A large console paste
++ * overruns the 128-byte L2 RX ring faster than the 5 ms poll can drain it; the
++ * bit17 flush then stalls and a bare RX_START does not restart the engine, so
++ * input stays dead until reboot while TX keeps working. This repeats the stock
++ * RX enable sequence from ak39_startup (minus the one-time sysctrl/pad setup)
++ * and resyncs rx_pos to the current DMA write pointer, dropping the overrun
++ * bytes so the console recovers on its own. Caller holds port->lock.
++ */
++static void ak39_rx_rearm(struct ak39_uart *u)
++{
++	void __iomem *b = u->port.membase;
++
++	writel_relaxed(readl_relaxed(b + UART_CONF1) | CONF1_RX_STA_CLR, b + UART_CONF1);
++	writel_relaxed(readl_relaxed(b + BUF_THRESHOLD) | RX_TH_CLR, b + BUF_THRESHOLD);
++	udelay(10);
++	writel_relaxed(readl_relaxed(b + BUF_THRESHOLD) & ~RX_TH_CLR, b + BUF_THRESHOLD);
++	udelay(10);
++	writel_relaxed(readl_relaxed(b + BUF_THRESHOLD) | RX_START, b + BUF_THRESHOLD);
++	writel_relaxed(CONF2_RXEN, b + UART_CONF2);
++	u->rx_pos = (readl_relaxed(b + DATA_CONF) >> 13) & 0x7f;
++}
++
+ static void ak39_rx_drain(struct ak39_uart *u)
+ {
+ 	struct uart_port *port = &u->port;
+ 	unsigned int wr, n = 0;
+-	u32 st;
++	u32 st, st2 = 0;
++	int waited = 0;
+ 	unsigned long flags;
+ 
+ 	spin_lock_irqsave(&port->lock, flags);
+@@ -108,13 +173,52 @@ static void ak39_rx_drain(struct ak39_uart *u)
+ 	 * first pause or 128 bytes.
+ 	 */
+ 	st = readl_relaxed(port->membase + UART_CONF2);
+-	if (st & (BIT(1) | BIT(2) | BIT(30))) {
+-		writel_relaxed((st & CONF2_INT_MASK) | (st & (BIT(1) | BIT(2) | BIT(30))),
++	/*
++	 * Flush the partial RX FIFO into the L2 ring, the way the stock RX handler
++	 * (uart_real.c FUN near c0154e..) does: clear any latched RX status (incl.
++	 * BIT3 RECVDATA_ERR), kick RX_START, then SPIN until CONF2 bit17 (0x20000)
++	 * clears -- that bit means "flush in progress"; only after it drops does the
++	 * DMA write pointer (DATA_CONF>>13) advance. Our old code kicked RX_START
++	 * only on BIT1/2/3/30 (never on BIT0, which is what a single byte sets) and
++	 * read the pointer immediately without waiting -- so single keystrokes never
++	 * reached the ring (C48/C49: wr frozen at 1, bit0 stuck set). Unconditional
++	 * + bounded wait fixes it; a no-data poll just re-arms RX and moves nothing.
++	 */
++	if (st & (BIT(1) | BIT(2) | BIT(3) | BIT(30)))
++		writel_relaxed((st & CONF2_INT_MASK) | (st & (BIT(1) | BIT(2) | BIT(3) | BIT(30))),
+ 			       port->membase + UART_CONF2);
+-		writel_relaxed(readl_relaxed(port->membase + BUF_THRESHOLD) | RX_START,
+-			       port->membase + BUF_THRESHOLD);
++	writel_relaxed(readl_relaxed(port->membase + BUF_THRESHOLD) | RX_START,
++		       port->membase + BUF_THRESHOLD);
++	{
++		int t = 10000;
++
++		while ((readl_relaxed(port->membase + UART_CONF2) & BIT(17)) && --t)
++			cpu_relax();
++		waited = 10000 - t;
+ 	}
++	st2 = readl_relaxed(port->membase + UART_CONF2);
+ 	wr = (readl_relaxed(port->membase + DATA_CONF) >> 13) & 0x7f;
++	if (AK39_UART_RXDBG) {
++		static unsigned int tick, errs;
++
++		if (st & (BIT(2) | BIT(3) | BIT(30)))
++			errs++;
++		/* Log on a data/error event (bits 2,3,30 -- NOT bit0, which is stuck
++		 * set at idle), on a ring-pointer move, or a ~1s heartbeat. waited =
++		 * how long the bit17 flush-wait spun (10000 = timed out). */
++		if ((st & (BIT(2) | BIT(3) | BIT(30))) || wr != u->rx_pos ||
++		    (tick++ % 200) == 0)
++			pr_emerg("ak39_rx: wr=%u rp=%u st=%08x st2=%08x DC=%08x waited=%d errs=%u\n",
++				 wr, u->rx_pos, st, st2,
++				 readl_relaxed(port->membase + DATA_CONF), waited, errs);
++	}
++	if (waited >= 10000) {
++		/* Flush never completed: the RX datapath is wedged (paste overran
++		 * the L2 ring). Re-arm and resync so the console recovers. */
++		ak39_rx_rearm(u);
++		wr = u->rx_pos;
++		pr_warn_ratelimited("ak39_uart: RX flush stalled; re-armed (paste overrun?)\n");
++	}
+ 	while (u->rx_pos != wr) {
+ 		unsigned char c = readb_relaxed(u->rxbuf + u->rx_pos);
+ 
+@@ -130,7 +234,7 @@ static void ak39_rx_drain(struct ak39_uart *u)
+ 
+ /* 115200 baud fills the 128-byte ring in ~11 ms: the threshold (32 bytes)
+  * and timeout interrupts drain it; the timer only catches a lost interrupt. */
+-static irqreturn_t ak39_rx_irq(int irq, void *dev)
++static irqreturn_t __maybe_unused ak39_rx_irq(int irq, void *dev)
+ {
+ 	ak39_rx_drain(dev);
+ 	return IRQ_HANDLED;
+@@ -150,23 +254,64 @@ static int ak39_startup(struct uart_port *port)
+ 	void __iomem *b = port->membase;
+ 	u32 v;
+ 
+-	/* clear the L2 RX buffer status, then the controller's RX state */
+-	v = readl_relaxed(u->l2ctrl + L2_BUF_STATUS);
+-	writel_relaxed(v | BIT(17 + port->line * 2), u->l2ctrl + L2_BUF_STATUS);
+-	writel_relaxed(readl_relaxed(b + UART_CONF1) | CONF1_EN | CONF1_TIMEOUT_EN |
+-		       CONF1_RX_STA_CLR, b + UART_CONF1);
++	/*
++	 * Enable the UART's L2-DMA receive path (stock FUN_c0154c18: clear
++	 * SYSCTRL+0x1c bit8 both UARTs, bit7 UART0 only). u-boot leaves it off
++	 * (its console polls the RX register directly), so without this the
++	 * controller never DMAs received bytes into L2 and input is dead.
++	 */
++	if (AK39_UART_RXDMA && u->sysctrl) {
++		v = readl_relaxed(u->sysctrl + 0x1c);
++		if (port->line == 0)
++			v &= ~BIT(7);
++		writel_relaxed(v & ~BIT(8), u->sysctrl + 0x1c);
++		/* re-assert this UART's L2 RX slot (FRACDMA + slots set in probe) */
++		v = readl_relaxed(u->l2ctrl + L2_BUF_STATUS);
++		writel_relaxed(v | BIT(17 + port->line * 2), u->l2ctrl + L2_BUF_STATUS);
++		/*
++		 * UART RX pad config. Stock set_termios (FUN_c01c293c) unconditionally
++		 * does SHAREPIN_CON1 (sysctrl+0x74) |= 0x180 -- bits 7,8 configure the
++		 * UART0 RX pad (input buffer / pull). u-boot's value 0x0200040c lacks
++		 * them and its own console still reads input, but the kernel's DMA RX
++		 * path gets NO signal without them: the receiver shows zero reaction to
++		 * keystrokes (C49/C52). Our earlier port wrote 0x0200040c back unchanged
++		 * (the C19 "no-op"), so bits 7,8 were never set. Set them now.
++		 */
++		v = readl_relaxed(u->sysctrl + 0x74);
++		writel_relaxed(v | 0x180, u->sysctrl + 0x74);
++	}
++	port->irq = 0;		/* poll-only; keep shutdown from free_irq()ing */
++
++	/*
++	 * UART register init, matching stock startup (FUN_c0154c18). CRITICAL:
++	 * CONF1 must NOT be written as a bare constant -- the 115200 baud divisor
++	 * lives in its low bits (stock: (div-1) | old & 0xffffffb0); u-boot set it
++	 * and the polled TX relies on it. A bare 0x30b00000 zeroes the divisor ->
++	 * baud 0 -> TX_END never asserts -> the console dies the instant /dev/console
++	 * is opened (this was the C34..C46 "no console" hang). RMW instead: keep the
++	 * divisor, only OR-in EN + TIMEOUT_EN.
++	 */
++	v = readl_relaxed(b + UART_CONF1);
++	v |= CONF1_EN | CONF1_TIMEOUT_EN;
++	writel_relaxed(v, b + UART_CONF1);
++	writel_relaxed(0, b + UART_CONF2);
+ 	writel_relaxed(0x1f << 16, b + STOPBIT_TIMEOUT);
+-	v = readl_relaxed(b + BUF_THRESHOLD) & ~0x1f;
+-	writel_relaxed(v | 0x1f, b + BUF_THRESHOLD);
++	writel_relaxed(readl_relaxed(b + DATA_CONF), b + DATA_CONF);
++	writel_relaxed(readl_relaxed(b + BUF_THRESHOLD) | 0x1f, b + BUF_THRESHOLD);
++	writel_relaxed(readl_relaxed(b + UART_CONF1) | CONF1_RX_STA_CLR, b + UART_CONF1);
++	writel_relaxed(0, b + UART_REG_A8);		/* stock: b[0xa8] = 0 */
+ 	writel_relaxed(readl_relaxed(b + BUF_THRESHOLD) | RX_TH_CLR, b + BUF_THRESHOLD);
+ 	udelay(10);
+ 	writel_relaxed(readl_relaxed(b + BUF_THRESHOLD) & ~RX_TH_CLR, b + BUF_THRESHOLD);
+ 	udelay(10);
+ 	writel_relaxed(readl_relaxed(b + BUF_THRESHOLD) | RX_START, b + BUF_THRESHOLD);
+ 	u->rx_pos = (readl_relaxed(b + DATA_CONF) >> 13) & 0x7f;
+-	if (port->irq > 0 && !request_irq(port->irq, ak39_rx_irq, 0, "ak39-uart", u))
+-		writel_relaxed((readl_relaxed(b + UART_CONF2) & CONF2_INT_MASK) |
+-			       BIT(21) | BIT(22) | BIT(28), b + UART_CONF2);
++	/*
++	 * CONF2 = the stock RX datapath enables. Safe without a storm because the
++	 * CPU IRQ is never requested (port->irq = 0): the UART raises irq 20 but it
++	 * stays masked at the GIC; the rx_timer poll + ak39_rx_drain flush it.
++	 */
++	writel_relaxed(CONF2_RXEN, b + UART_CONF2);
+ 	timer_setup(&u->rx_timer, ak39_rx_poll, 0);
+ 	mod_timer(&u->rx_timer, jiffies + msecs_to_jiffies(RX_POLL_MS));
+ 	return 0;
+@@ -183,6 +328,14 @@ static void ak39_shutdown(struct uart_port *port)
+ 			       port->membase + UART_CONF2);
+ 		free_irq(port->irq, u);
+ 	}
++	/* disable the L2-DMA RX path again (stock shutdown: set 0x1c bits) */
++	if (u->sysctrl) {
++		u32 v = readl_relaxed(u->sysctrl + 0x1c) | BIT(8);
++
++		if (port->line == 0)
++			v |= BIT(7);
++		writel_relaxed(v, u->sysctrl + 0x1c);
++	}
+ }
+ static void ak39_set_termios(struct uart_port *port, struct ktermios *new,
+ 			     const struct ktermios *old)
+@@ -245,6 +398,60 @@ static struct uart_driver ak39_driver = {
+ 	.cons		= &ak39_console,
+ };
+ 
++#ifdef CONFIG_SERIAL_EARLYCON
++#include <asm/early_ioremap.h>
++
++/* Pre-console diagnostic console. The earlycon core maps reg[0] (UART regs)
++ * to dev->port.membase for us, but the AK39 TX path also needs the L2
++ * controller (0x20140000) and this UART's L2 TX buffer (0x48001000), which
++ * live in unrelated address ranges the single earlycon mapping can't cover,
++ * so map them here. Hardware is already initialised by u-boot, which uses the
++ * same UART for its own console, so no setup beyond the putc sequence. */
++static void __iomem *ak39_ec_l2;
++static void __iomem *ak39_ec_tx;
++
++static void ak39_early_putc(struct uart_port *port, unsigned char c)
++{
++	void __iomem *b = port->membase;
++	int timeout = 100000;
++	u32 v;
++
++	if (!b || !ak39_ec_l2 || !ak39_ec_tx)
++		return;
++	writel_relaxed(readl_relaxed(b + UART_CONF1) | CONF1_TX_STA_CLR, b + UART_CONF1);
++	v = readl_relaxed(ak39_ec_l2 + L2_BUF_STATUS);
++	writel_relaxed(v | BIT(16 + port->line * 2), ak39_ec_l2 + L2_BUF_STATUS);
++	writel_relaxed(c, ak39_ec_tx);
++	writel_relaxed(0, ak39_ec_tx + 0x3c);
++	writel_relaxed(readl_relaxed(b + BUF_THRESHOLD) | BIT(11), b + BUF_THRESHOLD);
++	v = readl_relaxed(b + UART_CONF2) & CONF2_INT_MASK;
++	writel_relaxed(v | BIT(4) | BIT(16), b + UART_CONF2);
++	while (!(readl_relaxed(b + UART_CONF2) & CONF2_TX_END) && --timeout)
++		cpu_relax();
++}
++
++static void ak39_early_write(struct console *con, const char *s, unsigned int n)
++{
++	struct earlycon_device *dev = con->data;
++
++	uart_console_write(&dev->port, s, n, ak39_early_putc);
++}
++
++static int __init ak39_early_setup(struct earlycon_device *dev, const char *opt)
++{
++	if (!dev->port.membase)
++		return -ENODEV;
++	dev->port.line = 0;
++	ak39_ec_l2 = early_ioremap(0x20140000, 0x100);
++	ak39_ec_tx = early_ioremap(0x48001000, 0x100);
++	if (!ak39_ec_l2 || !ak39_ec_tx)
++		return -ENODEV;
++	dev->con->write = ak39_early_write;
++	return 0;
++}
++OF_EARLYCON_DECLARE(ak3918, "anyka,ak3918ev300-uart", ak39_early_setup);
++#endif /* CONFIG_SERIAL_EARLYCON */
++
+ static int ak39_uart_probe(struct platform_device *pdev)
+ {
+ 	struct ak39_uart *u;
+@@ -270,6 +477,31 @@ static int ak39_uart_probe(struct platform_device *pdev)
+ 	if (!u->l2ctrl || !u->txbuf)
+ 		return -ENOMEM;
+ 	u->rxbuf = u->txbuf + 0x80;
++	/* Stock 3.4 uart_hwport_init, dropped in the port: L2_FRACDMAADDR
++	 * (L2CTRL+0x84) bit 29 routes the controller's received bytes into
++	 * the CONBUF ring, and CONBUF8_15 (L2CTRL+0x8c, the driver's
++	 * L2_BUF_STATUS) bits 16+17+... allocate the per-uart TX/RX slots.
++	 * Without the FRACDMA bit the RX ring never fills and the polled
++	 * receive reads nothing: console output works, input is dead. */
++	{
++		u32 frac = readl_relaxed(u->l2ctrl + 0x84);
++		u32 conbuf = readl_relaxed(u->l2ctrl + L2_BUF_STATUS);
++
++		writel_relaxed(frac | BIT(29), u->l2ctrl + 0x84);
++		writel_relaxed(conbuf | (0x3 << (16 + u->port.line * 2)),
++			       u->l2ctrl + L2_BUF_STATUS);
++		pr_info("ak39-uart%u: L2 FRACDMA %08x -> %08x, CONBUF %08x -> %08x\n",
++			id, frac, readl_relaxed(u->l2ctrl + 0x84),
++			conbuf, readl_relaxed(u->l2ctrl + L2_BUF_STATUS));
++	}
++	/* SYSCTRL (0x08000000), for the 0x1c UART-enable bits toggled in
++	 * startup/shutdown. The pads themselves are already muxed by u-boot
++	 * (it runs its own console on this UART); the stock Linux driver does
++	 * NOT touch SHAREPIN_CON1 (0x74), so neither do we -- the earlier
++	 * 0x74 write here was a wrong guess and has been removed. */
++	u->sysctrl = devm_ioremap(&pdev->dev, 0x08000000, 0x100);
++	if (!u->sysctrl)
++		return -ENOMEM;
+ 	u->port.irq = platform_get_irq_optional(pdev, 0);
+ 	u->port.dev = &pdev->dev;
+ 	u->port.ops = &ak39_ops;

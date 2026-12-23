@@ -1,0 +1,861 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: linuxrrze <linuxrrze@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 18:17:14 +0100
+Subject: [PATCH] media: anyka-isp: SOI JX-H62 on MIPI, tuning styles of
+ unequal size
+
+Adds the H62 (id 0xa062, one lane, 360 Mbps), its THS-SETTLE value, and the
+vendor h62_1029 tuning layout, whose day and night styles differ in size.
+Also ports the optional low-light luma gain (off by default).
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ drivers/media/platform/anyka-isp/Makefile     |   1 +
+ .../media/platform/anyka-isp/ak39_isp2_3a.c   |  96 +++++
+ drivers/media/platform/anyka-isp/ak39_vi.c    | 130 +++++-
+ .../media/platform/anyka-isp/ak_isp_tuning.c  |  46 +-
+ .../media/platform/anyka-isp/ak_isp_tuning.h  |   7 +-
+ drivers/media/platform/anyka-isp/sensor_h62.c | 394 ++++++++++++++++++
+ 6 files changed, 648 insertions(+), 26 deletions(-)
+ create mode 100644 drivers/media/platform/anyka-isp/sensor_h62.c
+
+diff --git a/drivers/media/platform/anyka-isp/Makefile b/drivers/media/platform/anyka-isp/Makefile
+index 2558b26..782e750 100644
+--- a/drivers/media/platform/anyka-isp/Makefile
++++ b/drivers/media/platform/anyka-isp/Makefile
+@@ -2,3 +2,4 @@ ccflags-y += -Wno-error -Wno-unused-variable -Wno-unused-function
+ obj-$(CONFIG_VIDEO_AK39_VI) += ak-isp.o ak39_vi.o
+ ak-isp-y := ak39_isp2.o ak39_isp2_3a.o ispdrv_interface.o ak_isp_char.o ak_isp_tuning.o ak_sensor_i2c.o ak_sensor_common.o
+ obj-$(CONFIG_VIDEO_AK39_VI) += sensor_f22_f23_f28_f35_f37.o
++obj-$(CONFIG_VIDEO_AK39_VI) += sensor_h62.o
+diff --git a/drivers/media/platform/anyka-isp/ak39_isp2_3a.c b/drivers/media/platform/anyka-isp/ak39_isp2_3a.c
+index ba0d2a8..4970ab5 100644
+--- a/drivers/media/platform/anyka-isp/ak39_isp2_3a.c
++++ b/drivers/media/platform/anyka-isp/ak39_isp2_3a.c
+@@ -2903,6 +2903,99 @@ static int _calc_wdr_step(void)
+  
+  */
+ #define AE_WORK_PERIOD		2
++
++/*
++ * Low-light luma boost — behaviour-faithful port of the vendor blob's
++ * _isp_y_gain_work(), which this ISP revision dropped (isp->current_y_gain is
++ * set in ak_isp_vp_set_effect_attr but otherwise unused). See PORT-NOTES C64.
++ *
++ * The blob, each AE pass: if the sensor sits at high analog AND isp-digital gain
++ * (i.e. low light), it derives a digital luma gain, clamps it to [64, max] (64 =
++ * 1.0), slews it toward that target by +-4 per pass with a +-9 dead-band, and —
++ * when it changes — applies it through the YUV-effect path: effect.y_a = y_gain,
++ * effect.y_b and effect.uv_a scaled by y_gain/64 (uv_b and dark_margin_en left
++ * alone). Below the gain gates it snaps to unity (64) immediately.
++ *
++ * NOT bit-identical: the blob's boost magnitude comes from an AE-internal
++ * luminance pair (a620/a624) that is computed inside _calc_aec_para, a function
++ * that diverges between our revision and the blob, so it has no stable field to
++ * map. Here the magnitude is derived from OUR revision's own AE signal — the
++ * luminance deficit target_lumiance - current_calc_avg_compensation_lumi — which
++ * is faithful in spirit (more boost the more underexposed the scene). The gates,
++ * divisor and max are module params (recovered blob defaults unknown) so they can
++ * be tuned on hardware; the whole feature defaults OFF so flashing it is
++ * behaviourally inert until deliberately enabled and tuned.
++ */
++#define Y_GAIN_UNITY		64	/* 1.0 in the effect y_a fixed point (blob 0x40) */
++
++static int y_gain_boost;		/* master enable (default OFF: opt-in on HW) */
++module_param(y_gain_boost, int, 0644);
++MODULE_PARM_DESC(y_gain_boost, "low-light luma boost (0 default/off, 1 on); read each AE pass");
++static int y_gain_again_th = 0x7fffffff;	/* a_gain gate: boost only at/above this */
++module_param(y_gain_again_th, int, 0644);
++MODULE_PARM_DESC(y_gain_again_th, "analog-gain threshold to start boosting (tune on HW)");
++static int y_gain_ispdg_th = 0x7fffffff;	/* isp_d_gain gate */
++module_param(y_gain_ispdg_th, int, 0644);
++MODULE_PARM_DESC(y_gain_ispdg_th, "isp-digital-gain threshold to start boosting (tune on HW)");
++static int y_gain_div = 4;		/* luminance-deficit divisor (blob a6e5) */
++module_param(y_gain_div, int, 0644);
++MODULE_PARM_DESC(y_gain_div, "luma-boost divisor: y_gain = deficit*64/div (tune on HW)");
++static int y_gain_max = 255;		/* clamp (effect y_a is [0,255]) */
++module_param(y_gain_max, int, 0644);
++MODULE_PARM_DESC(y_gain_max, "max luma gain clamp, 64=1.0 (<=255 to fit effect y_a)");
++
++static int _isp_y_gain_work(void)
++{
++	AK_ISP_EFFECT_ATTR eff;
++	int target, div, y, cur, d;
++
++	if (!isp || !y_gain_boost)
++		return 0;
++
++	/* gate: only in low light — sensor at high analog AND isp-digital gain */
++	if (isp->ae_run_info_para.current_isp_d_gain < y_gain_ispdg_th ||
++	    isp->ae_run_info_para.current_a_gain     < y_gain_again_th) {
++		y = Y_GAIN_UNITY;	/* snapped to unity immediately (no slew) */
++	} else {
++		/* magnitude from luminance deficit (our-revision stand-in for the
++		 * blob's (a624 - a620) * 64 / a6e5) */
++		int deficit = isp->ae_para.target_lumiance -
++			isp->ae_run_info_para.current_calc_avg_compensation_lumi;
++
++		if (deficit < 0)
++			deficit = 0;
++		div = y_gain_div > 0 ? y_gain_div : 1;
++		target = (deficit * 64) / div;
++		if (target < Y_GAIN_UNITY)
++			target = Y_GAIN_UNITY;
++		if (target > y_gain_max)
++			target = y_gain_max;
++
++		/* slew current toward target: +-4 per pass, +-9 dead-band (blob) */
++		cur = isp->current_y_gain ? isp->current_y_gain : Y_GAIN_UNITY;
++		d = target - cur;
++		if (d > 9)
++			cur += 4;
++		else if (d < -9)
++			cur -= 4;
++		else
++			cur = target;	/* within dead-band: settle */
++		y = cur;
++	}
++
++	if (y == isp->current_y_gain)	/* unchanged: nothing to apply */
++		return 0;
++
++	/* apply through the YUV-effect path, scaling as the blob does */
++	eff = isp->effect_para;
++	eff.y_a  = y;				/* y_a := y_gain */
++	eff.y_b  = (eff.y_b  * y) / 64;		/* signed /64 == blob's rounding */
++	eff.uv_a = (eff.uv_a * y) / 64;
++	isp->current_y_gain = y;
++	_isp_set_yuveffect(&eff);
++	return 0;
++}
++
+ int ak_isp_ae_work(void)
+ {
+ 	int curr_envi_flag = 0;
+@@ -3041,6 +3134,9 @@ int ak_isp_ae_work(void)
+ 		isp->sensor_cb.sensor_timer_func();
+ 	}
+ 
++	/* low-light luma boost (ported feature, off unless y_gain_boost=1) */
++	_isp_y_gain_work();
++
+ 	return 0;
+ }
+ 
+diff --git a/drivers/media/platform/anyka-isp/ak39_vi.c b/drivers/media/platform/anyka-isp/ak39_vi.c
+index e034d46..353f8a3 100644
+--- a/drivers/media/platform/anyka-isp/ak39_vi.c
++++ b/drivers/media/platform/anyka-isp/ak39_vi.c
+@@ -90,11 +90,14 @@ static int nr3d;
+ /* SYSCTRL */
+ #define SYS_PERI_CTRL1	0x14
+ #define SYS_PERI_CTRL2	0x18
++#define SYS_CLKGATE1	0x1c	/* CLOCK_GATE_CTRL1: clearing a bit turns the clock ON */
+ #define SYS_RESET	0x20
+ #define SYS_SHARE0	0x74
+ #define SYS_SHARE1	0x78
+ #define RST_MIPI	16
+ #define RST_ISP		19
++#define GATE_MIPI	16	/* CLOCK_GATE_CTRL1 bit: MIPI controller clock (vendor "mipi") */
++#define GATE_CAMERA	19	/* CLOCK_GATE_CTRL1 bit: camera/ISP clock (vendor "camera") */
+ 
+ extern struct device *ak_isp_dma_dev;
+ int ak_sensor_i2c_set_client(struct i2c_client *client);
+@@ -217,6 +220,57 @@ static int mhz_to_thssettle(int mhz)
+ 	return ARRAY_SIZE(top) - 1;
+ }
+ 
++/*
++ * The table lookup above only gives a BASE THS-SETTLE index. The vendor
++ * ak_camera.c (mipi_thssettle_init) then refines it to land inside the D-PHY
++ * timing window for the actual bitrate: the base index can resolve to a
++ * settle time below the spec minimum (e.g. 360 Mbps -> base 5 = 94 ns, window
++ * [101,172] ns -> must bump to index 6 = 127 ns). Programming the un-refined
++ * value samples the data lanes too early and makes reception unreliable, so we
++ * port the refinement verbatim. (max_mbps, time_formula, settle_value):
++ */
++static const struct { int max_mbps, time_formula, settle_value; } ths_tbl[] = {
++	{110, 4, 0x0}, {150, 6, 0x1}, {200, 9, 0x2}, {250, 10, 0x3},
++	{300, 13, 0x4}, {400, 17, 0x5}, {500, 23, 0x6}, {600, 28, 0x7},
++	{700, 33, 0x8}, {800, 35, 0x9}, {1000, 44, 0xa},
++};
++
++/* IP settle time (ns) for a settle index at a given bitrate; vendor formula. */
++static int ths_settle_time(int settle, int mbps)
++{
++	int ui100 = 1000 * 100 / mbps;		/* 100x the unit interval, ns */
++	int i;
++
++	for (i = 0; i < ARRAY_SIZE(ths_tbl); i++)
++		if (ths_tbl[i].settle_value == settle)
++			return (2 * ths_tbl[i].time_formula * ui100) / 100;
++	return 0;
++}
++
++/* Base index refined into the D-PHY [min,max] settle window (vendor logic). */
++static int mhz_to_thssettle_refined(int mbps)
++{
++	int ui100 = 1000 * 100 / mbps;
++	int dphy_min = 85 + (6 * ui100 / 100);
++	int dphy_max = 145 + (10 * ui100 / 100);
++	int base = mhz_to_thssettle(mbps);
++	int t = ths_settle_time(base, mbps);
++	int i;
++
++	if (t <= dphy_min) {			/* too early: raise the index */
++		for (i = base; i < ARRAY_SIZE(ths_tbl); i++)
++			if (ths_settle_time(i, mbps) > dphy_min &&
++			    ths_settle_time(i, mbps) <= dphy_max)
++				return i;
++	} else if (t >= dphy_max) {		/* too late: lower the index */
++		for (i = base; i >= 0; i--)
++			if (ths_settle_time(i, mbps) > dphy_min &&
++			    ths_settle_time(i, mbps) <= dphy_max)
++				return i;
++	}
++	return base;				/* already in window */
++}
++
+ static void mipi_setup(struct ak39_vi *vi)
+ {
+ 	int mhz = 768, lanes = 2;
+@@ -226,7 +280,7 @@ static void mipi_setup(struct ak39_vi *vi)
+ 		vi->scb->sensor_get_parameter_func(GET_MIPI_MHZ, &mhz);
+ 		vi->scb->sensor_get_parameter_func(GET_MIPI_LANE, &lanes);
+ 	}
+-	ths = 0x80 | mhz_to_thssettle(mhz);
++	ths = 0x80 | mhz_to_thssettle_refined(mhz);
+ 
+ 	set_cis_pclk(vi, 75);
+ 	writel(readl(vi->sys + SYS_SHARE0) | 0x40000010, vi->sys + SYS_SHARE0);
+@@ -234,6 +288,16 @@ static void mipi_setup(struct ak39_vi *vi)
+ 	sys_bit(vi, SYS_PERI_CTRL1, 27, 0);	/* byte-clock reset off */
+ 	sys_bit(vi, SYS_PERI_CTRL1, 24, 1);	/* pclk from the PLL */
+ 	sys_bit(vi, SYS_PERI_CTRL1, 26, 1);	/* CIS input: MIPI */
++	/*
++	 * Open the MIPI controller clock gate before the second reset and the
++	 * D-PHY register writes below. The vendor ak_camera does this here with
++	 * clk_enable(pcdev->mipi_clk) (= clear GATE_MIPI in CLOCK_GATE_CTRL1,
++	 * gates are active-low). Our port had enabled only the camera and CIS
++	 * sclk clocks and left this gated: with the MIPI controller clock off,
++	 * the writeb()s to vi->mipi do not take and the receiver never runs --
++	 * so even a correctly detected sensor would produce no frames.
++	 */
++	sys_bit(vi, SYS_CLKGATE1, GATE_MIPI, 0);
+ 	soft_reset(vi, RST_MIPI);
+ 
+ 	writeb(0x7d, vi->mipi + 0x00);
+@@ -252,8 +316,18 @@ static void mipi_setup(struct ak39_vi *vi)
+ 	writeb(0x02, vi->mipi + 0xb3);		/* IO mode: MIPI */
+ 	writeb(0x04, vi->mipi + 0xb8);
+ 	writeb(0xc0, vi->mipi + 0x0d);
+-	/* EV300: the EV330 MIPI pin group bits must stay clear (see top) */
+-	writel(readl(vi->sys + SYS_SHARE1) & ~0x01F80000, vi->sys + SYS_SHARE1);
++	/*
++	 * Select the camera/MIPI pads: the vendor ak_group_config(ePIN_AS_MIPI)
++	 * clears SHARE_CFG2 (reg 0x78) bits 19..27 -- mask (0x1ff<<19) =
++	 * 0x0FF80000, written as 0. Our port had 0x01F80000 (bits 19..24 only),
++	 * a one-hex-digit slip that left bits 25..27 set, so three camera-pad
++	 * mux fields were never switched to MIPI. These bits are the camera
++	 * interface group (ePIN_AS_CAMERA covers them too), NOT the RMII pads
++	 * (SHARE_CFG13) nor the motor/LED GPIOs -- the stock firmware clears all
++	 * of 19..27 here and still drives the PTZ motors, so clearing them is
++	 * safe on this board.
++	 */
++	writel(readl(vi->sys + SYS_SHARE1) & ~0x0FF80000, vi->sys + SYS_SHARE1);
+ 	dev_info(vi->dev, "MIPI %d lane(s), %d Mbps, THS-SETTLE 0x%02x\n",
+ 		 lanes, mhz, ths);
+ }
+@@ -294,10 +368,18 @@ static AK_ISP_SENSOR_CB *probe_sensor(struct ak39_vi *vi)
+ 		si->sensor_set_power_on_func(-1, -1);
+ 		rd = si->sensor_read_id_func();
+ 		want = si->sensor_probe_id_func();
+-		if (rd == want) {
++		/* A real match is a positive id from both calls; -1/0 means the
++		 * candidate is absent. Requiring rd > 0 stops a 0==0 or -1==-1
++		 * coincidence from false-matching an unpopulated sensor. */
++		if (rd > 0 && rd == want) {
+ 			dev_info(vi->dev, "sensor id 0x%x\n", rd);
+ 			return si;
+ 		}
++		/* Log every miss: on a first bring-up this is what tells wiring/
++		 * clock/power faults (both -1, I2C never answered) apart from a
++		 * wrong-sensor board (a real-but-unexpected id). */
++		dev_info(vi->dev, "sensor[%d]: read id 0x%x, probe id 0x%x -- skip\n",
++			 index, rd, want);
+ 		si->sensor_set_power_off_func(-1, -1);
+ 		index++;
+ 	}
+@@ -333,7 +415,7 @@ static int vi_power_up(struct ak39_vi *vi)
+ 			writel(readl(vi->sys + 0x74 + 4 * i) | vi->share_board[i],
+ 			       vi->sys + 0x74 + 4 * i);
+ 
+-	sys_bit(vi, 0x1c, 19, 0);		/* camera/ISP clock gate on */
++	sys_bit(vi, SYS_CLKGATE1, GATE_CAMERA, 0);	/* camera/ISP clock gate on */
+ 	sys_bit(vi, SYS_PERI_CTRL1, 25, 0);
+ 	set_cis_sclk(vi, vi->mclk_mhz);
+ 	dev_info(vi->dev, "power up: share 74=%08x 78=%08x 7c=%08x clk2=%08x\n",
+@@ -372,6 +454,7 @@ static void vi_power_down(struct ak39_vi *vi)
+ 		vi->scb->sensor_set_power_off_func(-1, -1);
+ 	vi->scb = NULL;
+ 	sys_bit(vi, SYS_PERI_CTRL2, 18, 0);	/* CIS sclk off */
++	sys_bit(vi, SYS_CLKGATE1, GATE_MIPI, 1);	/* MIPI controller clock gate off (pairs with mipi_setup) */
+ }
+ 
+ /* ---------------------------------------------------- 3D-NR ref frame -- */
+@@ -674,20 +757,39 @@ static int start_streaming(struct vb2_queue *q, unsigned int count)
+ 	if (ret)
+ 		goto fail;
+ 
+-	/* as v4l2 S_CROP did on 4.4: the full window past the sensor's
+-	 * invalid border, then the output scale (the sub channel keeps the
+-	 * ISP default, as on 4.4). The crop is the whole 1080p window
+-	 * whatever the format: the main channel scaler makes the format
+-	 * (1280x720 = the same picture, smaller), as it does for the sub
+-	 * channel; at 1920x1080 nothing changes. */
++	/*
++	 * Crop the sensor's valid window, then scale it to the main format.
++	 * The crop MUST match what the sensor actually delivers: the ISP cut
++	 * engine waits for cut_height lines, so cropping 1080 lines from the
++	 * 720-line H62 would stall capture and no frame-done IRQ would ever
++	 * fire. Earlier this was hard-wired to CROP_W x CROP_H (1920x1080),
++	 * which is right only for a 1080p sensor (f22/f23/f37); the fitted H62
++	 * is 1280x720. Take the real size from the sensor (falling back to the
++	 * 1080p constants), minus the border offset. The main-channel PP is a
++	 * downscaler, so also clamp the output so it never has to scale up past
++	 * the crop (for the H62 the 1920x1080 default becomes 1280x720).
++	 */
+ 	{
+-		int l = 0, t = 0;
++		int l = 0, t = 0, sw = CROP_W, sh = CROP_H;
+ 
+ 		if (vi->scb->sensor_get_valid_coordinate_func)
+ 			vi->scb->sensor_get_valid_coordinate_func(&l, &t);
+-		ret = ispdrv_vi_set_crop(l, t, CROP_W, CROP_H);
++		if (vi->scb->sensor_get_resolution_func)
++			vi->scb->sensor_get_resolution_func(&sw, &sh);
++		sw -= l;
++		sh -= t;
++		if (vi->width > (u32)sw || vi->height > (u32)sh) {
++			if (vi->width > (u32)sw)
++				vi->width = sw;
++			if (vi->height > (u32)sh)
++				vi->height = sh;
++			vi->sizeimage = vi->width * vi->height * 3 / 2;
++			dev_info(vi->dev, "main clamped to sensor: %ux%u\n",
++				 vi->width, vi->height);
++		}
++		ret = ispdrv_vi_set_crop(l, t, sw, sh);
+ 		dev_info(vi->dev, "crop %d,%d %ux%u, main %ux%u: %d\n", l, t,
+-			 CROP_W, CROP_H, vi->width, vi->height, ret);
++			 sw, sh, vi->width, vi->height, ret);
+ 	}
+ 	ispdrv_vo_set_main_channel_scale(vi->width, vi->height);
+ 	if (sub_channel)
+diff --git a/drivers/media/platform/anyka-isp/ak_isp_tuning.c b/drivers/media/platform/anyka-isp/ak_isp_tuning.c
+index 9246eb6..e9ae17b 100644
+--- a/drivers/media/platform/anyka-isp/ak_isp_tuning.c
++++ b/drivers/media/platform/anyka-isp/ak_isp_tuning.c
+@@ -110,7 +110,8 @@ static int validate_style(const u8 *data, unsigned int size,
+ 	    get_unaligned_le32(data + 0x14) != sensor_id ||
+ 	    get_unaligned_le32(data + 0x24) != size ||
+ 	    (memcmp(data + 4, "3.05_032401", sizeof("3.05_032401")) &&
+-	     memcmp(data + 4, "4.003", 5)))
++	     memcmp(data + 4, "4.003", 5) &&
++	     memcmp(data + 4, "h62_1029", sizeof("h62_1029"))))
+ 		return -EINVAL;
+ 	for (i = 0; i < ARRAY_SIZE(modules); i++) {
+ 		if (size - offset < modules[i].size ||
+@@ -138,7 +139,7 @@ int ak_isp_tuning_load(struct device *dev, const char *name,
+ 		      unsigned int sensor_id, struct ak_isp_tuning *tuning)
+ {
+ 	const struct firmware *firmware;
+-	unsigned int count, size, style;
++	unsigned int count, size, style, offset;
+ 	int ret;
+ 
+ 	BUILD_BUG_ON(sizeof(AK_ISP_SENSOR_REG_INFO) != 4);
+@@ -149,22 +150,45 @@ int ak_isp_tuning_load(struct device *dev, const char *name,
+ 		ret = -EINVAL;
+ 		goto fail;
+ 	}
+-	count = get_unaligned_le32(firmware->data);
+-	size = get_unaligned_le32(firmware->data + 0x24);
+-	if (size >= STYLE_HEADER_SIZE && size <= firmware->size && !(firmware->size % size))
+-		count = firmware->size / size;
+-	if (!count || size < STYLE_HEADER_SIZE || size > firmware->size ||
+-	    count != firmware->size / size || firmware->size % size) {
++	/*
++	 * Styles may be UNEQUAL in size: vendor "h62_1029" H62 MIPI files carry a
++	 * 34682-byte day style followed by a 34678-byte night style. Each style is
++	 * self-describing (its own byte size at offset 0x24), so split the file by
++	 * those per-style sizes rather than assuming one global size * count. This
++	 * is a superset of the old equal-size handling, so "4.003"/"3.05" files
++	 * (every style the same size, each carrying the same 0x24) still parse.
++	 */
++	count = 0;
++	offset = 0;
++	while (offset < firmware->size) {
++		if (count >= AK_ISP_MAX_STYLES ||
++		    firmware->size - offset < STYLE_HEADER_SIZE) {
++			ret = -EINVAL;
++			goto fail;
++		}
++		size = get_unaligned_le32(firmware->data + offset + 0x24);
++		if (size < STYLE_HEADER_SIZE || size > firmware->size - offset) {
++			ret = -EINVAL;
++			goto fail;
++		}
++		tuning->style_offset[count] = offset;
++		offset += size;
++		count++;
++	}
++	if (!count) {
+ 		ret = -EINVAL;
+ 		goto fail;
+ 	}
+ 	for (style = 0; style < count; style++) {
+-		ret = validate_style(firmware->data + style * size, size, sensor_id, count);
++		const u8 *sdata = firmware->data + tuning->style_offset[style];
++
++		ret = validate_style(sdata, get_unaligned_le32(sdata + 0x24),
++				     sensor_id, count);
+ 		if (ret)
+ 			goto fail;
+ 	}
+ 	tuning->firmware = firmware;
+-	tuning->style_size = size;
++	tuning->style_size = get_unaligned_le32(firmware->data + 0x24);
+ 	tuning->style_count = count;
+ 	return 0;
+ fail:
+@@ -190,7 +214,7 @@ int ak_isp_tuning_apply(const struct ak_isp_tuning *tuning, unsigned int style,
+ 	scratch = kmalloc(scratch_size, GFP_KERNEL);
+ 	if (!scratch)
+ 		return -ENOMEM;
+-	data = tuning->firmware->data + style * tuning->style_size;
++	data = tuning->firmware->data + tuning->style_offset[style];
+ 	for (i = 0; i < ARRAY_SIZE(modules); i++) {
+ 		for (w = 0; w < ARRAY_SIZE(modules[i].writes); w++) {
+ 			const struct tuning_write *write = &modules[i].writes[w];
+diff --git a/drivers/media/platform/anyka-isp/ak_isp_tuning.h b/drivers/media/platform/anyka-isp/ak_isp_tuning.h
+index 35e8ff0..707a325 100644
+--- a/drivers/media/platform/anyka-isp/ak_isp_tuning.h
++++ b/drivers/media/platform/anyka-isp/ak_isp_tuning.h
+@@ -4,10 +4,15 @@
+ #include <linux/firmware.h>
+ #include <plat-anyka/ak_isp_drv.h>
+ 
++/* Max tuning styles (day/night + a few scene sets); vendor H62 files have 2. */
++#define AK_ISP_MAX_STYLES 8
++
+ struct ak_isp_tuning {
+ 	const struct firmware *firmware;
+-	unsigned int style_size;
++	unsigned int style_size;	/* first style's size; informational */
+ 	unsigned int style_count;
++	/* Byte offset of each style; styles may be UNEQUAL in size (h62_1029). */
++	unsigned int style_offset[AK_ISP_MAX_STYLES];
+ };
+ 
+ int ak_isp_tuning_load(struct device *dev, const char *name,
+diff --git a/drivers/media/platform/anyka-isp/sensor_h62.c b/drivers/media/platform/anyka-isp/sensor_h62.c
+new file mode 100644
+index 0000000..433aacf
+--- /dev/null
++++ b/drivers/media/platform/anyka-isp/sensor_h62.c
+@@ -0,0 +1,394 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * SmartSens H62 sensor driver for the Anyka AK3918EV300 (GWell/Yoosee board,
++ * fitted part: id 0xa062 @ I2C 0x60, 1280x720, MIPI 1 lane / 360 Mbps).
++ *
++ * Ported from the vendor 3.4.35 module (sensor_h62.ko, author ye_guohong,
++ * disassembled 2026-12-12) onto the 6.6 anyka-isp framework. The register
++ * init list comes from the ISP tuning file at runtime (isp_h62_mipi_1lane.conf),
++ * exactly as in the vendor flow.
++ *
++ * Register map (from the vendor module):
++ *   0x00  analog gain   (fine 4-bit in the vendor build; mode table zeroed)
++ *   0x01/0x02           exposure lsb/msb
++ *   0x0a/0x0b           chip id (0xa0/0x62)
++ *   0x20/0x21           frame width lsb/msb
++ *   0x22/0x23           frame height lsb/msb
++ *   0x46/0x57           night/gain-range switch written by the AE timer
++ */
++#include <linux/module.h>
++#include <linux/slab.h>
++#include "ak_sensor_common.h"
++
++#define SENSOR_I2C_ADDR         0x60
++#define SENSOR_MCLK             24
++#define SENSOR_REGADDR_BYTE     1
++#define SENSOR_DATA_BYTE        1
++#define MAX_FPS                 30
++#define SENSOR_OUTPUT_WIDTH     1280
++#define SENSOR_OUTPUT_HEIGHT    720
++#define SENSOR_VALID_OFFSET_X   0
++#define SENSOR_VALID_OFFSET_Y   0
++#define SENSROR_BUS_TYPE        BUS_TYPE_RAW
++
++#define SENSOR_IO_INTERFACE     MIPI_INTERFACE
++#define SENSOR_IO_LEVEL         0
++
++#define VSYNC_ACTIVE_MS         31
++#define MIPI_MHZ                360
++#define MIPI_LANE               1
++#define EXP_EFFECT_FRAMES       0
++#define PCLK_FREQ               (30 * SENSOR_OUTPUT_WIDTH * SENSOR_OUTPUT_HEIGHT)
++
++static u32 SENSOR_ID;
++static int g_fps = MAX_FPS;
++static int to_fps = MAX_FPS;
++static int to_fps_value;
++/* driver context, mirroring the vendor module's .data layout */
++static unsigned int ctx_width = SENSOR_OUTPUT_WIDTH;
++static unsigned int ctx_height = SENSOR_OUTPUT_HEIGHT;
++static unsigned int ctx_pclk = PCLK_FREQ;
++static unsigned int ctx_frame_lines = SENSOR_OUTPUT_HEIGHT;
++static unsigned int ctx_exp;
++
++static struct ak_sensor_parameter sensor_parameter[] = {
++	/* ucode   id      mclk  interface       mbps  lane  pclk */
++	{0xa062, 0xa062, 24, MIPI_INTERFACE, 360, 1, PCLK_FREQ},
++};
++
++static struct ak_sensor_parameter *current_sensor_parameter;
++
++static int h62_cmos_updata_d_gain(const unsigned int d_gain);
++static int h62_cmos_updata_a_gain(const unsigned int a_gain);
++static int h62_cmos_updata_exp_time(unsigned int exp_time);
++static int h62_cmos_update_a_gain_timer(void);
++
++static int h62_sensor_read_register(int reg)
++{
++	struct ak_sensor_i2c_data i2cdata;
++
++	i2cdata.u8DevAddr = SENSOR_I2C_ADDR;
++	i2cdata.u32RegAddr = reg;
++	i2cdata.u32RegAddrByteNum = SENSOR_REGADDR_BYTE;
++	i2cdata.u32Data = 0;
++	i2cdata.u32DataByteNum = SENSOR_DATA_BYTE;
++
++	return ak_sensor_read_register(&i2cdata);
++}
++
++static int h62_sensor_write_register(int reg, int data)
++{
++	struct ak_sensor_i2c_data i2cdata;
++
++	i2cdata.u8DevAddr = SENSOR_I2C_ADDR;
++	i2cdata.u32RegAddr = reg;
++	i2cdata.u32RegAddrByteNum = SENSOR_REGADDR_BYTE;
++	i2cdata.u32Data = data;
++	i2cdata.u32DataByteNum = SENSOR_DATA_BYTE;
++
++	return ak_sensor_write_register(&i2cdata);
++}
++
++static int h62_init(const AK_ISP_SENSOR_INIT_PARA *para)
++{
++	int i;
++	AK_ISP_SENSOR_REG_INFO *preg_info;
++
++	preg_info = para->reg_info;
++	for (i = 0; i < para->num; i++) {
++		if (preg_info->reg_addr == 0xffff)
++			ak_sensor_mdelay(preg_info->value);
++		else
++			h62_sensor_write_register(preg_info->reg_addr,
++						  preg_info->value);
++		preg_info++;
++	}
++
++	g_fps = to_fps = MAX_FPS;
++
++	return 0;
++}
++
++static int h62_probe_id(void)
++{
++	u32 id;
++	int i;
++
++	id = (h62_sensor_read_register(0x0a) & 0xff) << 8;
++	id |= h62_sensor_read_register(0x0b) & 0xff;
++
++	for (i = 0; i < ARRAY_SIZE(sensor_parameter); i++) {
++		if (id == sensor_parameter[i].sensor_ucode) {
++			current_sensor_parameter = &sensor_parameter[i];
++			break;
++		}
++	}
++
++	/* other boards have other sensors: 0 never matches read_id */
++	if (!current_sensor_parameter)
++		return 0;
++
++	SENSOR_ID = current_sensor_parameter->sensor_id;
++	return SENSOR_ID;
++}
++
++static int h62_read_id(void)
++{
++	/*
++	 * The H62 is identified by reading its chip id over I2C (0x0a/0x0b);
++	 * h62_probe_id() does that and caches the match in SENSOR_ID. Mirror
++	 * the f22/f23/f37 sensor driver here. An earlier port stubbed this to
++	 * a bare "return -1", so probe_sensor() -- which only accepts a sensor
++	 * when read_id == probe_id -- could NEVER match the H62 (-1 vs 0xa062),
++	 * and every capture failed at power-up with "no sensor answered on
++	 * I2C". That left the whole video pipeline dead.
++	 */
++	if (SENSOR_ID == 0)
++		SENSOR_ID = h62_probe_id();
++	if (SENSOR_ID == 0)
++		return -1;
++	return SENSOR_ID;
++}
++
++static int h62_get_resolution(int *width, int *height)
++{
++	*width = SENSOR_OUTPUT_WIDTH;
++	*height = SENSOR_OUTPUT_HEIGHT;
++	return 0;
++}
++
++static int h62_get_mclk(void)
++{
++	return SENSOR_MCLK;
++}
++
++static unsigned int get_frame_width(void)
++{
++	static unsigned int w;
++
++	if (!w)
++		w = ((h62_sensor_read_register(0x21) & 0xff) << 8) |
++		    (h62_sensor_read_register(0x20) & 0xff);
++	return w;
++}
++
++static unsigned int get_frame_height(void)
++{
++	static unsigned int h;
++
++	if (!h)
++		h = ((h62_sensor_read_register(0x23) & 0xff) << 8) |
++		    (h62_sensor_read_register(0x22) & 0xff);
++	return h;
++}
++
++static int h62_get_fps(void)
++{
++	return ctx_pclk / get_frame_width() / get_frame_height();
++}
++
++static int h62_get_valid_coordinate(int *x, int *y)
++{
++	*x = SENSOR_VALID_OFFSET_X;
++	*y = SENSOR_VALID_OFFSET_Y;
++	return 0;
++}
++
++static enum sensor_bus_type h62_get_bus_type(void)
++{
++	return SENSROR_BUS_TYPE;
++}
++
++static int h62_get_parameter(int param, void *value)
++{
++	int ret = 0;
++
++	switch ((enum sensor_get_param)param) {
++	case GET_MIPI_MHZ:
++		*((int *)value) = MIPI_MHZ;
++		break;
++	case GET_VSYNC_ACTIVE_MS:
++		*((int *)value) = VSYNC_ACTIVE_MS;
++		break;
++	case GET_CUR_FPS:
++		*((int *)value) = h62_get_fps();
++		break;
++	case GET_MIPI_LANE:
++		*((int *)value) = MIPI_LANE;
++		break;
++	case GET_INTERFACE:
++		*((int *)value) = SENSOR_IO_INTERFACE;
++		break;
++	case GET_SENSOR_IO_LEVEL:
++		*((int *)value) = SENSOR_IO_LEVEL;
++		break;
++	default:
++		ret = -1;
++		break;
++	}
++
++	return ret;
++}
++
++static int h62_set_power_on(const int pwdn_pin, const int reset_pin)
++{
++	ak_sensor_set_pin_as_gpio(pwdn_pin);
++	ak_sensor_set_pin_dir(pwdn_pin, 1);
++	ak_sensor_set_pin_level(pwdn_pin, 0);
++	ak_sensor_mdelay(10);
++
++	ak_sensor_set_pin_as_gpio(reset_pin);
++	ak_sensor_set_pin_dir(reset_pin, 1);
++	ak_sensor_set_pin_level(reset_pin, 0);
++	ak_sensor_mdelay(10);
++	ak_sensor_set_pin_level(reset_pin, 1);
++	ak_sensor_mdelay(20);
++
++	return 0;
++}
++
++static int h62_set_power_off(const int pwdn_pin, const int reset_pin)
++{
++	ak_sensor_set_pin_level(pwdn_pin, 1);
++	ak_sensor_set_pin_dir(pwdn_pin, 0);
++	return 0;
++}
++
++static void set_frame_height(unsigned int h)
++{
++	h62_sensor_write_register(0x23, (h >> 8) & 0xff);
++	h62_sensor_write_register(0x22, h & 0xff);
++	ctx_height = h;
++}
++
++static void set_exp_ctrl(unsigned int exp)
++{
++	h62_sensor_write_register(0x02, (exp >> 8) & 0xff);
++	h62_sensor_write_register(0x01, exp & 0xff);
++}
++
++static void update_frame_height_and_exp_ctrl(void)
++{
++	unsigned int frame_lines = ctx_frame_lines;
++	unsigned int max_exp = ctx_exp;
++	unsigned int exp;
++
++	exp = frame_lines - 8;
++	if (exp >= max_exp)
++		exp = max_exp;
++
++	if (frame_lines >= get_frame_height()) {
++		if (frame_lines != ctx_height)
++			set_frame_height(frame_lines);
++	} else {
++		set_exp_ctrl(exp);
++		if (frame_lines != ctx_height)
++			set_frame_height(frame_lines);
++		return;
++	}
++	set_exp_ctrl(exp);
++}
++
++static int h62_set_fps(const int fps)
++{
++	ctx_frame_lines = ctx_pclk / get_frame_width() / fps;
++	update_frame_height_and_exp_ctrl();
++	return 0;
++}
++
++static int h62_set_standby_in(const int pwdn_pin, const int reset_pin)
++{
++	return 0;
++}
++
++static int h62_set_standby_out(const int pwdn_pin, const int reset_pin)
++{
++	return 0;
++}
++
++static int h62_cmos_updata_d_gain(const unsigned int d_gain)
++{
++	return 0;
++}
++
++static int h62_cmos_updata_a_gain(const unsigned int a_gain)
++{
++	unsigned int fine = (a_gain >> 4) & 0xf;
++
++	/* the vendor gain-mode table is zero-initialised in the module, so
++	 * only the 4-bit fine gain field reaches reg 0x00 */
++	h62_sensor_write_register(0x00, fine & 0xf);
++	return 1;
++}
++
++static int h62_cmos_updata_exp_time(unsigned int exp_time)
++{
++	ctx_exp = exp_time;
++	update_frame_height_and_exp_ctrl();
++	return EXP_EFFECT_FRAMES;
++}
++
++static int h62_cmos_update_a_gain_timer(void)
++{
++#define UPDATE_FPS_TIMER_PERIOD (2) /* s */
++	static int start;
++	static time64_t stv;
++	unsigned int h62_gain;
++	unsigned int width;
++
++	h62_gain = ((h62_sensor_read_register(0x4f) & 0x3) << 8) |
++		   h62_sensor_read_register(0x4b);
++	width = ((h62_sensor_read_register(0x21) & 0xff) << 8) |
++		(h62_sensor_read_register(0x20) & 0xff);
++
++	if ((to_fps != g_fps) && !start) {
++		start = 1;
++		stv = ktime_get_seconds();
++	}
++
++	if (start == 1) {
++		time64_t tv = ktime_get_seconds();
++
++		if (tv >= stv + UPDATE_FPS_TIMER_PERIOD) {
++			if (h62_gain > 0xc1) {
++				h62_sensor_write_register(0x46, 0xca);
++				h62_sensor_write_register(0x57, 0x85);
++			} else {
++				h62_sensor_write_register(0x46, 0xc2);
++				h62_sensor_write_register(0x57, 0x80);
++			}
++			h62_set_fps(g_fps);
++			stv = tv;
++			start = 0;
++		}
++	}
++
++	return 0;
++}
++
++static AK_ISP_SENSOR_CB h62_callback = {
++	.sensor_init_func			= h62_init,
++	.sensor_read_reg_func			= h62_sensor_read_register,
++	.sensor_write_reg_func			= h62_sensor_write_register,
++	.sensor_read_id_func			= h62_read_id,
++	.sensor_update_a_gain_func		= h62_cmos_updata_a_gain,
++	.sensor_update_d_gain_func		= h62_cmos_updata_d_gain,
++	.sensor_updata_exp_time_func		= h62_cmos_updata_exp_time,
++	.sensor_timer_func			= h62_cmos_update_a_gain_timer,
++
++	.sensor_probe_id_func			= h62_probe_id,
++	.sensor_get_resolution_func		= h62_get_resolution,
++	.sensor_get_mclk_func			= h62_get_mclk,
++	.sensor_get_fps_func			= h62_get_fps,
++	.sensor_get_valid_coordinate_func	= h62_get_valid_coordinate,
++	.sensor_get_bus_type_func		= h62_get_bus_type,
++	.sensor_get_parameter_func		= h62_get_parameter,
++
++	.sensor_set_power_on_func		= h62_set_power_on,
++	.sensor_set_power_off_func		= h62_set_power_off,
++	.sensor_set_fps_func			= h62_set_fps,
++	.sensor_set_standby_in_func		= h62_set_standby_in,
++	.sensor_set_standby_out_func		= h62_set_standby_out,
++};
++
++AK_SENSOR_MODULE(h62_callback, h62)

@@ -1,0 +1,750 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: linuxrrze <linuxrrze@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 18:17:14 +0100
+Subject: [PATCH] misc: add the AK39 stepper motor driver (pan / tilt)
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ drivers/misc/Kconfig      |   8 +
+ drivers/misc/Makefile     |   1 +
+ drivers/misc/ak39-motor.c | 706 ++++++++++++++++++++++++++++++++++++++
+ 3 files changed, 715 insertions(+)
+ create mode 100644 drivers/misc/ak39-motor.c
+
+diff --git a/drivers/misc/Kconfig b/drivers/misc/Kconfig
+index d8ad757..f71754f 100644
+--- a/drivers/misc/Kconfig
++++ b/drivers/misc/Kconfig
+@@ -671,3 +671,11 @@ config AK39_VENC
+ 	  space (/dev/uio0). The encoder itself is driven from user space.
+ 
+ endmenu
++
++config AK39_MOTOR
++	tristate "AK3918EV300 PTZ stepper motor driver (GWell port)"
++	depends on OF && GPIOLIB
++	help
++	  6.6 port of the vendor ak_motor.c for the GWell/Yoosee PTZ camera
++	  (AK3918EV300_JW_F37_V10). Two stepper motors, no limit switches,
++	  the vendor 'm' ioctl ABI on /dev/ak-motor0 and /dev/ak-motor1.
+diff --git a/drivers/misc/Makefile b/drivers/misc/Makefile
+index 10ba386..5786ad6 100644
+--- a/drivers/misc/Makefile
++++ b/drivers/misc/Makefile
+@@ -76,3 +76,4 @@ obj-y				+= keba/
+ obj-y				+= amd-sbi/
+ obj-$(CONFIG_MISC_RP1)		+= rp1/
+ obj-$(CONFIG_AK39_VENC)	+= ak39_venc.o
++obj-$(CONFIG_AK39_MOTOR) += ak39-motor.o
+diff --git a/drivers/misc/ak39-motor.c b/drivers/misc/ak39-motor.c
+new file mode 100644
+index 0000000..f160d59
+--- /dev/null
++++ b/drivers/misc/ak39-motor.c
+@@ -0,0 +1,706 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * Anyka AK3918EV300 PTZ stepper motor driver — 6.6 port of the vendor
++ * drivers/misc/ak_motor.c (anyka 3.4.35, author lixinhai).
++ *
++ * Board: GWell/Yoosee PTZ (AK3918EV300_JW_F37_V10): two motors,
++ * no limit switches (vendor gpio_hit = -1). Steps are driven by an
++ * hrtimer (the vendor used the anyka hardware timer; HZ=100 jiffies are
++ * too coarse for the 2-64 ms step delays).
++ *
++ * The userland ABI is kept identical to the vendor module: the 'm' ioctls
++ * (AK_MOTOR_SET_ANG_SPEED .. AK_MOTOR_TURN_STOP and the Anycloud V500 set
++ * MOTOR_PARM/MOTOR_GET_STATUS), the read()/poll() event channel, and the
++ * misc device names ak-motor0/ak-motor1.
++ */
++#include <linux/module.h>
++#include <linux/platform_device.h>
++#include <linux/miscdevice.h>
++#include <linux/hrtimer.h>
++#include <linux/ktime.h>
++#include <linux/math64.h>
++#include <linux/gpio/consumer.h>
++#include <linux/of.h>
++#include <linux/slab.h>
++#include <linux/uaccess.h>
++#include <linux/poll.h>
++#include <linux/wait.h>
++#include <linux/mutex.h>
++#include <linux/list.h>
++#include <linux/io.h>
++
++#include <dt-bindings/gpio/gpio.h>
++
++/*
++ * Share-pin (pin-mux) fix.
++ *
++ * This DT port drives the GPIOs through the generic gpio-mmio (bgpio) driver,
++ * which toggles the GPIO data registers but does NOT switch a pad's function
++ * to GPIO -- there is no pinctrl/pinmux in the tree. The 8 motor phase pins
++ * (pan 65 66 67 6, tilt 7 8 9 68) come out of reset muxed to another function,
++ * so gpiod_set_value() never reached the pads: every ioctl succeeded but the
++ * stepper did not move. The vendor BSP switches them with ak_setpin_as_gpio();
++ * all 8 live in SHAREPIN_CON2 (AK_VA_SYSCTRL + 0x78 -> phys 0x08000078).
++ *
++ * Replicating the vendor sharepin_cfg_gpio2[] table
++ * (anyka34 arch/arm/mach-ak39/ak39-gpio.c) for exactly those pins -- field bit,
++ * and whether it is a 1-bit select (set) or a 2-bit field (clear then set low):
++ *     pin 65  bit  2  1-bit  -> set bit 2
++ *     pin 66  bit  3  2-bit  -> clear 3..4,  set 3
++ *     pin 67  bit  5  2-bit  -> clear 5..6,  set 5
++ *     pin  6  bit  7  2-bit  -> clear 7..8,  set 7
++ *     pin  7  bit  9  2-bit  -> clear 9..10, set 9
++ *     pin  8  bit 11  2-bit  -> clear 11..12,set 11
++ *     pin  9  bit 13  2-bit  -> clear 13..14,set 13
++ *     pin 68  bit 15  2-bit  -> clear 15..16,set 15
++ * => CON2 = (CON2 & ~CLR) | SET. CLR = bits 3..16 (the seven 2-bit fields);
++ *    SET = the GPIO-select bit of each of the 8 fields. Touches only the motor
++ *    pins (pin 64 at bits 0..1 and pins 69+ at bit 17+ are left untouched).
++ */
++#define AK_SHAREPIN_CON2_PHYS	0x08000078
++#define AK_MOTOR_PIN_MUX_CLR	0x0001FFF8u	/* bits 3..16 */
++#define AK_MOTOR_PIN_MUX_SET	0x0000AAACu	/* bits 2,3,5,7,9,11,13,15 */
++
++static void ak39_motor_mux_pins_as_gpio(struct device *dev)
++{
++	void __iomem *con2;
++	u32 v;
++
++	con2 = ioremap(AK_SHAREPIN_CON2_PHYS, sizeof(u32));
++	if (!con2) {
++		dev_warn(dev, "sharepin ioremap failed; motor pads may stay unmuxed\n");
++		return;
++	}
++	v = readl(con2);
++	v = (v & ~AK_MOTOR_PIN_MUX_CLR) | AK_MOTOR_PIN_MUX_SET;
++	writel(v, con2);
++	v = readl(con2);   /* read back the live value for the boot log */
++	iounmap(con2);
++	dev_info(dev, "sharepin CON2 motor pins muxed as GPIO (readback 0x%08x; expect bits 2,3,5,7,9,11,13,15 set)\n", v);
++}
++
++/*
++ * The vendor's <plat-anyka/ak_motor.h> ABI, inline (the header is not in
++ * this tree):
++ */
++#define AK_MOTOR_IOC_MAGIC		'm'
++#define AK_MOTOR_SET_ANG_SPEED		_IOW(AK_MOTOR_IOC_MAGIC, 11, int)
++#define AK_MOTOR_GET_ANG_SPEED		_IOR(AK_MOTOR_IOC_MAGIC, 12, int)
++#define AK_MOTOR_TURN_CLKWISE		_IOW(AK_MOTOR_IOC_MAGIC, 13, int)
++#define AK_MOTOR_TURN_ANTICLKWISE	_IOW(AK_MOTOR_IOC_MAGIC, 14, int)
++#define AK_MOTOR_GET_HIT_STATUS		_IOW(AK_MOTOR_IOC_MAGIC, 15, int)
++#define AK_MOTOR_TURN_STOP		_IOW(AK_MOTOR_IOC_MAGIC, 16, int)
++
++#define AK_MOTOR_EVENT_HIT		(1)
++#define AK_MOTOR_EVENT_UNHIT		(1 << 1)
++#define AK_MOTOR_EVENT_STOP		(1 << 2)
++#define AK_MOTOR_HITTING_LEFT		(1 << 0)
++#define AK_MOTOR_HITTING_RIGHT		(1 << 1)
++#define AK_MOTOR_MIN_SPEED		(1)
++#define AK_MOTOR_MAX_SPEED		(200)
++
++#define MOTOR_PARM			_IOW(AK_MOTOR_IOC_MAGIC, 0x00, int)
++#define MOTOR_SPEED_STEP		_IOW(AK_MOTOR_IOC_MAGIC, 0x20, int)
++#define MOTOR_SPEED_ANGLE		_IOW(AK_MOTOR_IOC_MAGIC, 0x21, int)
++#define MOTOR_MOVE_LIMIT		_IOW(AK_MOTOR_IOC_MAGIC, 0x40, int)
++#define MOTOR_MOVE_NOLIMIT		_IOW(AK_MOTOR_IOC_MAGIC, 0x41, int)
++#define MOTOR_STOP			_IOW(AK_MOTOR_IOC_MAGIC, 0x42, int)
++#define MOTOR_GET_STATUS		_IOW(AK_MOTOR_IOC_MAGIC, 0x43, int)
++#define MOTOR_RESET			_IOW(AK_MOTOR_IOC_MAGIC, 0x60, int)
++#define MOTOR_MIDDLE			_IOW(AK_MOTOR_IOC_MAGIC, 0x61, int)
++#define MOTOR_CRUISE			_IOW(AK_MOTOR_IOC_MAGIC, 0x62, int)
++#define MOTOR_BOUNDARY			_IOW(AK_MOTOR_IOC_MAGIC, 0x63, int)
++
++enum motor_status {
++	MOTOR_IS_STOP = 0,
++	MOTOR_IS_RUNNING,
++};
++
++struct motor_parm {
++	int pos;
++	int speed_step;
++	int steps_one_circle;
++	int total_steps;
++	int boundary_steps;
++};
++
++struct motor_message {
++	enum motor_status status;
++	int pos;
++	int speed_step;
++	int speed_angle;
++	int steps_one_circle;
++	int total_steps;
++	int boundary_steps;
++	int attach_timer;
++};
++
++#define AK_MOTOR_PHASE_NUM	4
++#define AK_MOTOR_HIT_NUM	2
++
++#define MOTOR_TURN_CLKWISE_VAL	(0)
++#define MOTOR_TURN_ANTICLKWISE	(1)
++#define MOTOR_DEFAULT_DELAY_MS	(2)
++#define MOTOR_MIN_DELAY_MS	(2)
++
++/* Speed ramp defaults (DT-overridable: "start-speed", "accel-steps"). */
++#define MOTOR_START_SPEED	(3)	/* safe pull-in speed (~58 ms/step) the ramp begins at */
++#define MOTOR_ACCEL_STEPS	(48)	/* steps to ramp start->target rate, and back down to stop */
++
++/* clockwise full-step sequence */
++static const unsigned char ctrl_tbl_cw[] = {0x03, 0x06, 0x0c, 0x09};
++static const int cycle_steps = 2048;
++static const int ctrl_phrase = ARRAY_SIZE(ctrl_tbl_cw);
++
++#define MOTOR_STATUS_RUNNING	(1)
++#define MOTOR_STATUS_STOPING	(2)
++#define MOTOR_STATUS_STOPED	(3)
++
++struct ak_motor {
++	struct device *dev;
++	struct gpio_desc *phase[AK_MOTOR_PHASE_NUM];
++	struct gpio_desc *hit[AK_MOTOR_HIT_NUM];
++	unsigned int angular_speed;
++	struct hrtimer timer;
++	ktime_t period;		/* target (cruise) step delay */
++	ktime_t start_period;	/* safe pull-in step delay the ramp starts at */
++	u32 accel_steps;	/* steps to ramp start<->target */
++	char *name;
++	struct miscdevice miscdev;
++
++	spinlock_t lock;
++	/* current open file's state */
++	struct ak_motor_dev *curr_dev;
++
++	struct {
++		int cw;
++		int steps;
++		int remain_steps;
++		int total;		/* steps commanded this move (for the ramp) */
++		int ctrl_index;
++		int running;
++	} runtime;
++
++	struct list_head list;
++};
++
++static LIST_HEAD(motor_list);
++static DEFINE_MUTEX(list_lock);
++
++struct ak_motor_dev {
++	struct ak_motor *motor;
++	spinlock_t lock;
++	int rd_flags;
++	struct notify_data {
++		int hit_num;
++		int event;
++		int remain_steps;
++	} data;
++	int is_open;
++	wait_queue_head_t event;
++
++	struct motor_parm Param;
++};
++
++#define ms_unit			(1000)
++static inline int get_delay_by_speed(int speed)
++{
++	int steps = (speed * 64 * 64) / (360 * 2);
++	int time = ms_unit / steps;
++
++	if (time < MOTOR_DEFAULT_DELAY_MS)
++		time = MOTOR_DEFAULT_DELAY_MS;
++
++	return time;
++}
++
++static void ak_motor_stop(struct ak_motor_dev *motor_dev);
++
++static int ak_motor_open(struct inode *inode, struct file *file)
++{
++	struct ak_motor *motor;
++	struct ak_motor_dev *motor_dev;
++
++	mutex_lock(&list_lock);
++	list_for_each_entry(motor, &motor_list, list) {
++		if (iminor(inode) == motor->miscdev.minor) {
++			mutex_unlock(&list_lock);
++			goto found;
++		}
++	}
++	mutex_unlock(&list_lock);
++	dev_err(motor->dev, "no device\n");
++	return -ENODEV;
++
++found:
++	if (motor->curr_dev) {
++		/* state persists across opens (freed in remove()); reuse it */
++		dev_dbg(motor->dev, "reusing existing motor state\n");
++		motor_dev = motor->curr_dev;
++	} else {
++		motor_dev = kzalloc(sizeof(*motor_dev), GFP_KERNEL);
++		if (!motor_dev)
++			return -ENOMEM;
++
++		init_waitqueue_head(&motor_dev->event);
++		spin_lock_init(&motor_dev->lock);
++		motor_dev->motor = motor;
++		motor->curr_dev = motor_dev;
++		motor_dev->data.event = 0;
++		motor_dev->is_open = 1;
++
++		motor_dev->Param.pos = 0;
++		motor_dev->Param.steps_one_circle = cycle_steps;
++		motor_dev->Param.total_steps = cycle_steps;
++		motor_dev->Param.speed_step =
++			1000 / get_delay_by_speed(motor->angular_speed);
++		motor_dev->Param.boundary_steps = 0;
++	}
++
++	file->private_data = motor_dev;
++	return 0;
++}
++
++static int ak_motor_release(struct inode *inode, struct file *file)
++{
++	/*
++	 * Fire-and-forget: the userland tool issues a move by ioctl and may
++	 * exit immediately, so close() races ahead of the first hrtimer tick.
++	 * We must NOT stop the move or free the state the hrtimer still uses
++	 * here -- doing so cancelled the move before any step fired, and
++	 * kfree()-ing while the timer was armed was a use-after-free. The
++	 * per-motor state lives for the device's lifetime (freed in remove())
++	 * and is reused by the next open(); an in-flight move runs to
++	 * completion on its own and de-energises the coils when it ends.
++	 */
++	return 0;
++}
++
++static ssize_t ak_motor_read(struct file *file, char __user *data,
++			     size_t len, loff_t *ofs)
++{
++	struct ak_motor_dev *motor_dev = file->private_data;
++	unsigned long flags;
++	int ret;
++
++	wait_event_interruptible(motor_dev->event, motor_dev->rd_flags != 0);
++
++	spin_lock_irqsave(&motor_dev->lock, flags);
++	ret = copy_to_user(data, &motor_dev->data, sizeof(motor_dev->data));
++	memset(&motor_dev->data, 0, sizeof(motor_dev->data));
++	motor_dev->rd_flags = 0;
++	spin_unlock_irqrestore(&motor_dev->lock, flags);
++
++	return ret ? -EFAULT : (int)sizeof(motor_dev->data);
++}
++
++static __poll_t ak_motor_poll(struct file *file, poll_table *wait)
++{
++	struct ak_motor_dev *motor_dev = file->private_data;
++	__poll_t mask = 0;
++
++	poll_wait(file, &motor_dev->event, wait);
++	if (motor_dev->rd_flags != 0)
++		mask |= POLLIN;
++
++	return mask;
++}
++
++static void ak_motor_event_notify(struct ak_motor *motor, int num, int event)
++{
++	struct ak_motor_dev *motor_dev = motor->curr_dev;
++	unsigned long flags;
++
++	if (!motor_dev)
++		return;
++
++	spin_lock_irqsave(&motor_dev->lock, flags);
++	motor_dev->data.hit_num = num;
++	motor_dev->data.event |= event;
++	motor_dev->data.remain_steps = motor->runtime.remain_steps;
++	motor_dev->rd_flags = 1;
++	spin_unlock_irqrestore(&motor_dev->lock, flags);
++
++	wake_up_interruptible(&motor_dev->event);
++}
++
++static void ak_motor_all_phases(struct ak_motor *motor, int on)
++{
++	int j;
++
++	for (j = 0; j < AK_MOTOR_PHASE_NUM; j++)
++		gpiod_set_value(motor->phase[j], on ? !!((1 << j) & ctrl_tbl_cw[motor->runtime.ctrl_index]) : 0);
++}
++
++/*
++ * Trapezoidal speed ramp. A geared stepper driven at its top rate from a dead
++ * stop stalls instead of turning (this was the earlier angular-speed=100 "no
++ * move"), so a move cannot just use a fixed fast period. Instead we start at a
++ * safe pull-in delay (start_period) and linearly shorten the per-step delay to
++ * the target (cruise) over accel_steps, then lengthen it back over the final
++ * accel_steps so the move stops cleanly without losing position. Short moves
++ * (< 2*accel_steps) never reach cruise -- they ramp up then straight back down,
++ * which is exactly what we want. If the target is not faster than the start (or
++ * ramping is disabled with accel_steps=0) the delay is simply constant, so the
++ * old fixed-rate behaviour is preserved when start==target.
++ *
++ * Called from the hrtimer callback with motor_dev->lock held, after steps has
++ * been decremented, so runtime.steps is the number of steps still to do.
++ */
++static u64 ak_motor_step_delay(struct ak_motor *motor)
++{
++	u64 start  = ktime_to_ns(motor->start_period);
++	u64 target = ktime_to_ns(motor->period);
++	u32 accel  = motor->accel_steps;
++	int remain = motor->runtime.steps;		/* steps still to do */
++	int sofar  = motor->runtime.total - remain;	/* steps done incl. this one */
++	int ramp;
++
++	if (target >= start || accel == 0)
++		return target;				/* no speed-up requested */
++
++	ramp = min(sofar, remain);
++	if (ramp < 0)
++		ramp = 0;
++	if ((u32)ramp >= accel)
++		return target;				/* cruising at target rate */
++
++	/* delay = start - (start - target) * ramp / accel */
++	return start - div_u64((start - target) * (u64)ramp, accel);
++}
++
++static enum hrtimer_restart ak_motor_step(struct hrtimer *t)
++{
++	struct ak_motor *motor = container_of(t, struct ak_motor, timer);
++	struct ak_motor_dev *motor_dev = motor->curr_dev;
++	int domore = HRTIMER_RESTART;
++
++	if (!motor_dev)
++		return HRTIMER_NORESTART;
++
++	spin_lock(&motor_dev->lock);
++
++	if (motor->runtime.steps <= 0 ||
++	    motor->runtime.running != MOTOR_STATUS_RUNNING) {
++		motor->runtime.running = MOTOR_STATUS_STOPED;
++		ak_motor_all_phases(motor, 0);
++		ak_motor_event_notify(motor, 0, AK_MOTOR_EVENT_STOP);
++		domore = HRTIMER_NORESTART;
++		goto out;
++	}
++
++	/* advance the phase sequence */
++	motor->runtime.ctrl_index = motor->runtime.cw ?
++		(motor->runtime.ctrl_index + 1) % ctrl_phrase :
++		(motor->runtime.ctrl_index - 1 + ctrl_phrase) % ctrl_phrase;
++	ak_motor_all_phases(motor, 1);
++
++	motor->runtime.steps--;
++	motor->runtime.remain_steps = motor->runtime.steps;
++
++	if (motor->runtime.cw) {
++		motor_dev->Param.pos -= 1;
++		if (motor_dev->Param.pos < 0)
++			motor_dev->Param.pos = 0;
++	} else {
++		motor_dev->Param.pos += 1;
++		if (motor_dev->Param.pos >= motor_dev->Param.total_steps)
++			motor_dev->Param.pos = motor_dev->Param.total_steps - 1;
++	}
++
++	/*
++	 * Re-arm for the next step one period from this expiry. A periodic
++	 * hrtimer MUST advance its own expiry: returning HRTIMER_RESTART alone
++	 * re-enqueues at the original (now past) expiry, so every step after
++	 * the first would fire immediately -- the per-step delay (and thus the
++	 * speed setting) would apply only to step 1 and the stepper would be
++	 * driven far too fast to move. Only the stepping path reaches here; the
++	 * stop path above jumps straight to out with HRTIMER_NORESTART.
++	 */
++	hrtimer_forward_now(&motor->timer, ns_to_ktime(ak_motor_step_delay(motor)));
++
++out:
++	spin_unlock(&motor_dev->lock);
++	return domore;
++}
++
++static int ak_motor_turn(struct ak_motor_dev *motor_dev, int cw, int steps)
++{
++	struct ak_motor *motor = motor_dev->motor;
++	unsigned long flags;
++
++	spin_lock_irqsave(&motor_dev->lock, flags);
++	motor->runtime.cw = cw;
++	motor->runtime.steps = steps;
++	motor->runtime.remain_steps = steps;
++	motor->runtime.total = steps;
++	motor->runtime.running = MOTOR_STATUS_RUNNING;
++	motor->runtime.ctrl_index = 0;
++	/*
++	 * Clear any completion state left by a previous move so a waiter that
++	 * poll()s after issuing this one blocks until THIS move's STOP, rather
++	 * than returning immediately on a stale event (the per-open state now
++	 * persists across opens -- see ak_motor_release()).
++	 */
++	motor_dev->rd_flags = 0;
++	memset(&motor_dev->data, 0, sizeof(motor_dev->data));
++	spin_unlock_irqrestore(&motor_dev->lock, flags);
++
++	/* First tick waits the safe pull-in interval; the ramp takes over from there. */
++	hrtimer_start(&motor->timer, motor->start_period, HRTIMER_MODE_REL);
++	dev_info(motor->dev,
++		 "turn %s steps=%d ramp %lld->%lld us over %u (phase gpios %d %d %d %d)\n",
++		 cw ? "cw" : "acw", steps, ktime_to_us(motor->start_period),
++		 ktime_to_us(motor->period), motor->accel_steps,
++		 desc_to_gpio(motor->phase[0]), desc_to_gpio(motor->phase[1]),
++		 desc_to_gpio(motor->phase[2]), desc_to_gpio(motor->phase[3]));
++	return 0;
++}
++
++static void ak_motor_stop(struct ak_motor_dev *motor_dev)
++{
++	struct ak_motor *motor = motor_dev->motor;
++	unsigned long flags;
++
++	spin_lock_irqsave(&motor_dev->lock, flags);
++	motor->runtime.running = MOTOR_STATUS_STOPING;
++	spin_unlock_irqrestore(&motor_dev->lock, flags);
++}
++
++static long ak_motor_ioctl(struct file *file, unsigned int cmd,
++			   unsigned long arg)
++{
++	struct ak_motor_dev *motor_dev = file->private_data;
++	struct ak_motor *motor = motor_dev->motor;
++	int val, ret = 0;
++
++	if (_IOC_TYPE(cmd) != AK_MOTOR_IOC_MAGIC)
++		return -ENOTTY;
++
++	switch (cmd) {
++	case AK_MOTOR_SET_ANG_SPEED: {
++		u32 delay;
++
++		if (get_user(val, (int __user *)arg))
++			return -EFAULT;
++		if (val < AK_MOTOR_MIN_SPEED || val > AK_MOTOR_MAX_SPEED)
++			return -EINVAL;
++
++		motor->angular_speed = val;
++		delay = get_delay_by_speed(motor->angular_speed);
++		motor->period = ms_to_ktime(max(delay, (u32)MOTOR_MIN_DELAY_MS));
++		motor_dev->Param.speed_step = 1000 / max(delay, (u32)MOTOR_MIN_DELAY_MS);
++		break;
++	}
++	case AK_MOTOR_GET_ANG_SPEED:
++		if (put_user(motor->angular_speed, (int __user *)arg))
++			return -EFAULT;
++		break;
++
++	case AK_MOTOR_TURN_CLKWISE:
++		if (get_user(val, (int __user *)arg))
++			return -EFAULT;
++		if (val < 0)
++			return -EINVAL;
++		ak_motor_turn(motor_dev, MOTOR_TURN_CLKWISE_VAL, val);
++		break;
++
++	case AK_MOTOR_TURN_ANTICLKWISE:
++		if (get_user(val, (int __user *)arg))
++			return -EFAULT;
++		if (val < 0)
++			return -EINVAL;
++		ak_motor_turn(motor_dev, MOTOR_TURN_ANTICLKWISE, val);
++		break;
++
++	case AK_MOTOR_GET_HIT_STATUS:
++		/* this board has no limit switches: never hit */
++		val = 0;
++		if (put_user(val, (int __user *)arg))
++			return -EFAULT;
++		fallthrough;
++	case AK_MOTOR_TURN_STOP:
++		ak_motor_stop(motor_dev);
++		break;
++
++	case MOTOR_GET_STATUS: {
++		struct motor_message mesg;
++
++		memset(&mesg, 0, sizeof(mesg));
++		mesg.total_steps = motor_dev->Param.total_steps;
++		mesg.speed_step = motor_dev->Param.speed_step;
++		mesg.steps_one_circle = motor_dev->Param.steps_one_circle;
++		mesg.status = (motor->runtime.running == MOTOR_STATUS_RUNNING) ?
++			      MOTOR_IS_RUNNING : MOTOR_IS_STOP;
++		mesg.pos = motor_dev->Param.pos;
++
++		if (copy_to_user((void __user *)arg, &mesg, sizeof(mesg)))
++			ret = -EFAULT;
++		break;
++	}
++
++	case MOTOR_PARM: {
++		struct motor_parm parm;
++
++		if (copy_from_user(&parm, (void __user *)arg, sizeof(parm)))
++			return -EFAULT;
++
++		if (parm.steps_one_circle <= 0 || parm.total_steps <= 0 ||
++		    parm.total_steps > parm.steps_one_circle ||
++		    parm.pos < 0 || parm.pos >= parm.total_steps ||
++		    parm.speed_step <= 0)
++			return -EINVAL;
++
++		memcpy(&motor_dev->Param, &parm, sizeof(parm));
++		break;
++	}
++
++	case MOTOR_SPEED_STEP:
++		if (get_user(val, (int __user *)arg))
++			return -EFAULT;
++		if (val <= 0)
++			return -EINVAL;
++		motor_dev->Param.speed_step = val;
++		motor->period = ns_to_ktime(NSEC_PER_SEC / val);
++		break;
++
++	default:
++		break;
++	}
++
++	return ret;
++}
++
++static const struct file_operations ak_motor_fops = {
++	.owner = THIS_MODULE,
++	.open = ak_motor_open,
++	.release = ak_motor_release,
++	.read = ak_motor_read,
++	.poll = ak_motor_poll,
++	.unlocked_ioctl = ak_motor_ioctl,
++};
++
++static int ak39_motor_probe(struct platform_device *pdev)
++{
++	struct device *dev = &pdev->dev;
++	struct ak_motor *motor;
++	const char *label;
++	u32 speed = 100;
++	int i, ret;
++
++	motor = devm_kzalloc(dev, sizeof(*motor), GFP_KERNEL);
++	if (!motor)
++		return -ENOMEM;
++
++	if (device_property_read_string(dev, "label", &label) == 0) {
++		motor->name = devm_kasprintf(dev, GFP_KERNEL, "%s", label);
++	} else {
++		motor->name = devm_kasprintf(dev, GFP_KERNEL, "ak-motor%d",
++					     pdev->id);
++	}
++	if (!motor->name)
++		return -ENOMEM;
++
++	/* Switch the pads to GPIO function BEFORE acquiring/driving them --
++	 * without this the generic gpio-mmio writes never reach the pins.
++	 * Idempotent RMW on CON2; both motor devices share it (all 8 pins). */
++	ak39_motor_mux_pins_as_gpio(dev);
++
++	for (i = 0; i < AK_MOTOR_PHASE_NUM; i++) {
++		motor->phase[i] = devm_gpiod_get_index_optional(dev, "phase", i,
++								GPIOD_OUT_LOW);
++		if (IS_ERR(motor->phase[i])) {
++			dev_err(dev, "phase gpio %d: %ld\n", i,
++				PTR_ERR(motor->phase[i]));
++			return PTR_ERR(motor->phase[i]);
++		}
++		if (!motor->phase[i]) {
++			dev_err(dev, "missing phase gpio %d\n", i);
++			return -ENODEV;
++		}
++	}
++
++	/* optional limit switches (this board has none) */
++	for (i = 0; i < AK_MOTOR_HIT_NUM; i++) {
++		motor->hit[i] = devm_gpiod_get_index_optional(dev, "hit", i,
++							      GPIOD_IN);
++		if (IS_ERR(motor->hit[i]))
++			motor->hit[i] = NULL;
++	}
++
++	device_property_read_u32(dev, "angular-speed", &speed);
++	motor->angular_speed = clamp(speed, (u32)AK_MOTOR_MIN_SPEED,
++				     (u32)AK_MOTOR_MAX_SPEED);
++	motor->period = ms_to_ktime(get_delay_by_speed(motor->angular_speed));
++
++	/* speed ramp: safe pull-in start, and how many steps to accelerate over */
++	{
++		u32 start_speed = MOTOR_START_SPEED;
++		u32 accel_steps = MOTOR_ACCEL_STEPS;
++
++		device_property_read_u32(dev, "start-speed", &start_speed);
++		device_property_read_u32(dev, "accel-steps", &accel_steps);
++		start_speed = clamp(start_speed, (u32)AK_MOTOR_MIN_SPEED,
++				    (u32)AK_MOTOR_MAX_SPEED);
++		motor->start_period = ms_to_ktime(get_delay_by_speed(start_speed));
++		motor->accel_steps = accel_steps;
++	}
++
++	spin_lock_init(&motor->lock);
++	hrtimer_setup(&motor->timer, ak_motor_step, CLOCK_MONOTONIC, HRTIMER_MODE_REL);
++
++	motor->dev = dev;
++	motor->miscdev.minor = MISC_DYNAMIC_MINOR;
++	motor->miscdev.name = motor->name;
++	motor->miscdev.fops = &ak_motor_fops;
++
++	platform_set_drvdata(pdev, motor);
++	mutex_lock(&list_lock);
++	list_add_tail(&motor->list, &motor_list);
++	mutex_unlock(&list_lock);
++
++	ret = misc_register(&motor->miscdev);
++	if (ret) {
++		dev_err(dev, "misc_register: %d\n", ret);
++		return ret;
++	}
++
++	dev_info(dev, "ak-motor '%s' ready (speed %u)\n", motor->name,
++		 motor->angular_speed);
++	return 0;
++}
++
++static void ak39_motor_remove(struct platform_device *pdev)
++{
++	struct ak_motor *motor = platform_get_drvdata(pdev);
++
++	hrtimer_cancel(&motor->timer);
++	misc_deregister(&motor->miscdev);
++	mutex_lock(&list_lock);
++	list_del(&motor->list);
++	mutex_unlock(&list_lock);
++	/* persistent per-open state is freed here, after the timer is stopped */
++	kfree(motor->curr_dev);
++	motor->curr_dev = NULL;
++	return;
++}
++
++static const struct of_device_id ak39_motor_of_match[] = {
++	{ .compatible = "gwell,ak39-motor" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, ak39_motor_of_match);
++
++static struct platform_driver ak39_motor_driver = {
++	.driver = {
++		.name = "ak39-motor",
++		.of_match_table = ak39_motor_of_match,
++	},
++	.probe = ak39_motor_probe,
++	.remove = ak39_motor_remove,
++};
++module_platform_driver(ak39_motor_driver);
++
++MODULE_AUTHOR("Anyka / GWell port");
++MODULE_DESCRIPTION("AK3918EV300 PTZ stepper motor driver (6.6 port)");
++MODULE_LICENSE("GPL");

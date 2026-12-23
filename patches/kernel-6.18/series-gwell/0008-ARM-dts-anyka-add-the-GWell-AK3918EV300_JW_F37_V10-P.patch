@@ -1,0 +1,450 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: linuxrrze <linuxrrze@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 18:17:15 +0100
+Subject: [PATCH] ARM: dts: anyka: add the GWell AK3918EV300_JW_F37_V10 PTZ
+ camera
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ arch/arm/boot/dts/anyka/Makefile              |   1 +
+ arch/arm/boot/dts/anyka/ak3918ev300-gwell.dts | 423 ++++++++++++++++++
+ 2 files changed, 424 insertions(+)
+ create mode 100644 arch/arm/boot/dts/anyka/ak3918ev300-gwell.dts
+
+diff --git a/arch/arm/boot/dts/anyka/Makefile b/arch/arm/boot/dts/anyka/Makefile
+index 3abfe2c..e784a50 100644
+--- a/arch/arm/boot/dts/anyka/Makefile
++++ b/arch/arm/boot/dts/anyka/Makefile
+@@ -1,2 +1,3 @@
+ dtb-$(CONFIG_ARCH_ANYKA) += ak3918ev300-tc100.dtb
+ dtb-y += ak3918ev300-tc100.dtb
++dtb-$(CONFIG_ARCH_ANYKA) += ak3918ev300-gwell.dtb
+diff --git a/arch/arm/boot/dts/anyka/ak3918ev300-gwell.dts b/arch/arm/boot/dts/anyka/ak3918ev300-gwell.dts
+new file mode 100644
+index 0000000..00dd9a0
+--- /dev/null
++++ b/arch/arm/boot/dts/anyka/ak3918ev300-gwell.dts
+@@ -0,0 +1,423 @@
++// SPDX-License-Identifier: GPL-2.0
++/dts-v1/;
++/ {
++	model = "GWell/Yoosee PTZ (AK3918EV300_JW_F37_V10) (Anyka AK3918EV300)";
++	compatible = "gwell,ak3918ev300-jw-f37", "anyka,ak3918ev300";
++	#address-cells = <1>;
++	#size-cells = <1>;
++	interrupt-parent = <&intc>;
++
++	aliases {
++		serial0 = &uart0;
++	};
++
++	chosen {
++		bootargs = "console=ttySAK0,115200n8 loglevel=7 root=/dev/ram0 rdinit=/init ak39_vi.sub_channel=1";
++		/* lets a bare `earlycon` on the cmdline bind to this UART via
++		 * OF_EARLYCON_DECLARE (anyka,ak3918ev300-uart) before console
++		 * handover. u-boot's bootargs override `bootargs` above but NOT
++		 * stdout-path, so earlycon still finds the port. */
++		stdout-path = "serial0:115200n8";
++	};
++
++	memory@80000000 {
++		device_type = "memory";
++		/* Linux RAM = 30 MB (0x80000000-0x81e00000), as the stock firmware.
++		 * C86 tried `reg = <0x80000000 0x4000000>` (full 64 MB) + dropped `mem=`
++		 * so Linux would manage all of DDR -> SILENT HANG right after "Starting
++		 * kernel" (the kernel mapped/used the upper DDR as RAM in early boot,
++		 * before the console). Reverted. The media pools below live in the upper
++		 * DDR as `no-map` regions OUTSIDE this node, like the stock `vram`: the
++		 * kernel never maps them as RAM, the drivers memremap() them at runtime,
++		 * and a bad region degrades to a driver error, not an early hang. */
++		reg = <0x80000000 0x1e00000>;
++	};
++
++	reserved-memory {
++		#address-cells = <1>;
++		#size-cells = <1>;
++		ranges;
++
++	/* Capture pool (VI / vb2 buffers + 3D-NR reference frames): 20 MB FIXED
++	 * `no-map` region in the UPPER DDR, at 0x82a00000-0x83e00000.
++	 *
++	 * WHY no-map and OUTSIDE the 30 MB memory node (not `linux,cma`):
++	 *   `linux,cma` needs struct pages, i.e. the region must be inside the
++	 *   kernel's managed RAM (the memory node). To put a big pool in the upper
++	 *   DDR we would have to extend the node to 64 MB and drop `mem=` -- which
++	 *   is exactly what C86 did and it HUNG silently right after "Starting
++	 *   kernel" (the kernel mapped/used the upper DDR as RAM in early boot,
++	 *   before the console). So instead this is a `no-map` reserved region the
++	 *   kernel REMOVES from its map; the VI driver binds it via of_reserved_mem
++	 *   and dma_alloc_coherent()/vb2 pulls from the memremap()ed region. The
++	 *   stock firmware does the same thing (its `vram`). If the region ever
++	 *   fails to bind, the VI driver falls back to the default CMA ("using
++	 *   CMA/system") -- a smaller pool, NOT an early hang.
++	 *
++	 * HISTORY (keep): an even earlier revision hard-coded a pool at
++	 * 0x80600000 INSIDE the 30 MB, overlapping the kernel BSS -> memblock_reserve
++	 * on live kernel memory in early_init_fdt_scan_reserved_mem() -> same silent
++	 * hang. These `no-map` regions sit at 0x81e00000+ (above the 30 MB Linux
++	 * window and above `_end`), so they can never hit the kernel's low area. */
++	capture_pool: capture@82a00000 {
++		compatible = "shared-dma-pool";
++		no-map;
++		reg = <0x82a00000 0x1400000>;   /* 20 MB, 0x82a00000-0x83e00000 */
++	};
++
++		/* Video encoder (reference frames, streams, command lists): 12 MB FIXED
++		 * `no-map` region at 0x81e00000-0x82a00000 -- just above the 30 MB Linux
++		 * window, in the upper DDR = the stock firmware's `vram` location. Was
++		 * 4 MB @0x81a00000 (inside the 30 MB), which starved the encoder ("no
++		 * room in the encoder pool, 3D-NR off"). The venc driver supports a
++		 * no-map region directly (pool_reserved / memremap path) and allocates
++		 * ~9600K (ak39_venc.pool=) from it. Taken by &venc_pool phandle, so
++		 * base/size are free to change. The SD boot's transient uImage load at
++		 * 0x82000000 sits here but is consumed by u-boot before the kernel
++		 * touches this region, so there is no runtime conflict. */
++		venc_pool: venc@81e00000 {
++			compatible = "shared-dma-pool";
++			no-map;
++			reg = <0x81e00000 0xc00000>;   /* 12 MB, 0x81e00000-0x82a00000 */
++		};
++	};
++
++	cpus {
++		#address-cells = <1>;
++		#size-cells = <0>;
++		cpu@0 {
++			device_type = "cpu";
++			compatible = "arm,arm926ej-s";
++			reg = <0>;
++		};
++	};
++
++	intc: interrupt-controller@8000000 {
++		compatible = "anyka,ak3918ev300-intc";
++		reg = <0x08000000 0x100>;
++		interrupt-controller;
++		#interrupt-cells = <1>;
++	};
++
++	sysintc: interrupt-controller@8000030 {
++		compatible = "anyka,ak3918ev300-sysintc";
++		interrupt-controller;
++		#interrupt-cells = <1>;
++		interrupts = <3>;
++	};
++
++	timer@80000b4 {
++		compatible = "anyka,ak3918ev300-timer";
++		reg = <0x08000000 0x100>;
++		interrupt-parent = <&sysintc>;
++		interrupts = <5>;
++		clock-frequency = <12000000>;
++	};
++
++	asic_clk: asic-clk {
++		compatible = "fixed-clock";
++		#clock-cells = <0>;
++		clock-frequency = <120000000>;
++	};
++
++	l2: l2@20140000 {
++		compatible = "anyka,ak3918ev300-l2";
++		reg = <0x20140000 0x100>, <0x48000000 0x2000>, <0x08000000 0x100>;
++		interrupts = <12>;
++	};
++
++	/* SPI NOR flash (8 MiB, FM25Q64) */
++	spi0: spi@20120000 {
++		compatible = "anyka,ak3918ev300-spi";
++		reg = <0x20120000 0x1000>;
++		#address-cells = <1>;
++		#size-cells = <0>;
++
++		flash@0 {
++			compatible = "jedec,spi-nor";
++			reg = <0>;
++			spi-max-frequency = <25000000>;
++
++			/* The layout of this board, not the TC100's. Everything is
++			 * read-only: the TC100 updater writes by partition name and
++			 * offset, which would overwrite the boot chain here. Flash
++			 * this camera with an external programmer. */
++			partitions {
++				compatible = "fixed-partitions";
++				#address-cells = <1>;
++				#size-cells = <1>;
++
++				partition@0 {
++					label = "boot";	/* U-Boot 2013.10 and its partition table */
++					reg = <0x000000 0x038000>;
++					read-only;
++				};
++				partition@38000 {
++					label = "stock-kernel";
++					reg = <0x038000 0x180000>;
++					read-only;
++				};
++				partition@1b8000 {
++					label = "mac";
++					reg = <0x1b8000 0x001000>;
++					read-only;
++				};
++				partition@1b9000 {
++					label = "env";	/* U-Boot environment */
++					reg = <0x1b9000 0x001000>;
++					read-only;
++				};
++				partition@1ba000 {
++					label = "stock-a";
++					reg = <0x1ba000 0x100000>;
++					read-only;
++				};
++				partition@2ba000 {
++					label = "stock-b";
++					reg = <0x2ba000 0x100000>;
++					read-only;
++				};
++				partition@3ba000 {
++					label = "kernel";	/* this kernel (uImage + DTB), read by the environment */
++					reg = <0x3ba000 0x1c3000>;
++					read-only;
++				};
++				partition@57d000 {
++					label = "initrd";	/* initramfs (cpio.xz) */
++					reg = <0x57d000 0x1ed000>;
++					read-only;
++				};
++				partition@76a000 {
++					label = "stock-tail";
++					reg = <0x76a000 0x096000>;
++					read-only;
++				};
++			};
++		};
++	};
++
++	mmc0: mmc@20100000 {
++		compatible = "anyka,ak3918ev300-mmc0";
++		reg = <0x20100000 0x8000>;
++		interrupts = <4>;
++		clocks = <&asic_clk>;
++		power-gpios = <&gpio1 10 1>;	/* TF-power GPIO 42, active low */
++		bus-width = <1>;	/* C76: 1-BIT only. This board (AK3918EV300_JW_F37_V10)
++					 * wires ONLY DAT0 -- the vendor board file
++					 * mach-ak3918ev300_jw_f37_v10.c sets .bus_width =
++					 * MCI_BUS_WIDTH_1. DAT1-3 are not connected and float to
++					 * the pull-ups; the C75 L2-buffer dump proved it (every
++					 * received nibble was 0xE/0xF: DAT1/2/3 stuck high, only
++					 * DAT0 varying). The earlier <4> assumed the ePIN_AS_MCI
++					 * mux drove all four lines -- it does not on this HW, so
++					 * every 4-bit read assembled garbage and failed CRC. */
++		max-frequency = <25000000>;
++		cap-sd-highspeed;	/* restored after C71 diagnostic; HS on top of the L2-prearm read fix */
++		broken-cd;
++	};
++
++	usb: usb@20200000 {
++		compatible = "anyka,ak3918ev300-usb";
++		reg = <0x20200000 0x10000>;
++		interrupts = <18>, <19>;
++		clocks = <&asic_clk>;
++	};
++
++	gpio0: gpio@20170000 {
++		compatible = "anyka,ak3918ev300-gpio";
++		reg = <0x20170018 4>, <0x2017000c 4>, <0x20170000 4>;
++		reg-names = "dat", "set", "dirout";
++		gpio-controller;
++		#gpio-cells = <2>;
++		ngpios = <32>;
++
++		/* RDA5995 wifi power: GPIO 0, high = on. A gpio-hog is only
++		 * honoured as a CHILD of its controller, and its `gpios`
++		 * property takes NO phandle (the parent IS the controller).
++		 * The old root-level `wifi_power` node was never scanned. */
++		wifi-power-hog {
++			gpio-hog;
++			gpios = <0 0>;
++			output-high;
++			line-name = "rda5995-power";
++		};
++	};
++
++	gpio1: gpio@20170004 {
++		compatible = "anyka,ak3918ev300-gpio";
++		reg = <0x2017001c 4>, <0x20170010 4>, <0x20170004 4>;
++		reg-names = "dat", "set", "dirout";
++		gpio-controller;
++		#gpio-cells = <2>;
++		ngpios = <32>;
++
++		/* TF (SD) card power, GPIO 42 = line 10, LOW = on: owned by akmci
++		 * (power-gpios of mmc0). No hog here -- a hog and a raw register
++		 * write in akmci disagreed with the gpio-mmio shadow and every
++		 * other write to this bank cut the card's power (C96). */
++	};
++
++	gpio2: gpio@20170008 {
++		compatible = "anyka,ak3918ev300-gpio";
++		reg = <0x20170020 4>, <0x20170014 4>, <0x20170008 4>;
++		reg-names = "dat", "set", "dirout";
++		gpio-controller;
++		#gpio-cells = <2>;
++		ngpios = <22>;
++	};
++
++	watchdog@80000e4 {
++		compatible = "anyka,ak3918ev300-wdt";
++		reg = <0x080000e4 0x8>;
++	};
++
++	/*
++	 * Board GPIOs, AUTHORITATIVE from the vendor board file for this exact
++	 * machine, mach-ak3918ev300_jw_f37_v10.c (anyka34 tree). Peripherals and
++	 * their pins:
++	 *   system_state_led  GPIO 5   (leds[] array, out, default high)
++	 *   SD power TF-POWER GPIO 42  (akgpio, out) -> gpio1 node hog + akmci
++	 *   speaker amp spk   GPIO 41  (akpcm spk_down_gpio, out, en=low)
++	 *   IR illum ir-led   GPIO 69  (akgpio, out, default low)
++	 *   IR-cut gpio-ircut_a GPIO 80 (akgpio, out, low=day) -- userspace sysfs
++	 *   PIR motion sensor GPIO 84  (akgpio, IN) -- userspace reads it
++	 *   reset/RST         GPIO 81  (akgpio gpio81-RST out / gpio_keys KEY_0)
++	 *   sensor reset      GPIO 49  (aksensor pin_reset)
++	 *   motor H phases    65 66 67 6 ; motor V phases 7 8 9 68
++	 * The board file leds[] holds ONLY system_state_led; red/blue below are
++	 * NOT in it (pins 47/15 are freed RMII pads) -- left in but UNVERIFIED,
++	 * remove if they map to nothing on the real board.
++	 */
++	leds {
++		compatible = "gpio-leds";
++		led-red {	/* UNVERIFIED: not in board file (freed RMII pad 47) */
++			label = "red";
++			gpios = <&gpio1 15 0>;
++			default-state = "off";
++		};
++		led-blue {	/* UNVERIFIED: not in board file (freed RMII pad 15) */
++			label = "blue";
++			gpios = <&gpio0 15 0>;
++			default-state = "on";
++		};
++		system_state_led {
++			label = "system_state_led";
++			gpios = <&gpio0 5 0>;
++			default-state = "on";
++		};
++		/*
++		 * IR illumination LED. Board file akgpio export "ir-led" = GPIO
++		 * 69 = gpio2 line 5 (dir OUT, default LOW = off in daytime). The
++		 * earlier port used GPIO 19 (a freed RMII pad), not the IR LED --
++		 * night-vision illumination would not have worked.
++		 */
++		led-ir {
++			label = "ir";
++			gpios = <&gpio2 5 0>;
++			default-state = "off";
++		};
++	};
++
++	i2c0: i2c@20150000 {
++		compatible = "anyka,ak3918ev300-i2c";
++		reg = <0x20150000 0x100>;
++		interrupts = <13>;
++		clocks = <&asic_clk>;
++		clock-frequency = <100000>;
++		#address-cells = <1>;
++		#size-cells = <0>;
++	};
++
++	vi: video-input@20000000 {
++		compatible = "anyka,ak3918ev300-vi";
++		reg = <0x08000000 0x100>, <0x20400000 0x100>;
++		interrupts = <1>;
++		memory-region = <&capture_pool>;
++		i2c-bus = <&i2c0>;
++		mclk-mhz = <24>;
++		/* sensor reset: GPIO 49, active low (1), as the stock kernels of the TC100
++		 * and of the TS100 declare it; pulsed before the sensor is probed. On the
++		 * TC100 the pin reads high by itself, on the TS100 of issue #18 it reads
++		 * low and holds the sensor in reset */
++		reset-gpios = <&gpio1 17 1>;
++		/* OR-ed into SYSCTRL 0x74/0x78/0x7c/0x80 at stream start: the
++		 * sensor clock pad (pin 3) and the I2C pins (27, 28). The 4.4
++		 * values also muxed the Ethernet RMII pads (10 11 13 14 15 19 20
++		 * 23 24 47), which took the LEDs, IR LED, speaker amp and reset
++		 * button away from the GPIO block: this camera has no Ethernet */
++		anyka,sharepin-or = <0x40000310 0x0 0x0 0x0>;
++	};
++
++	/* Allegro DVT encoder (H.264 / H.265 / JPEG), driven from user space */
++	venc: video-encoder@20020000 {
++		compatible = "anyka,ak3918ev300-venc";
++		reg = <0x20020000 0x10000>;
++		interrupts = <2>;
++		memory-region = <&venc_pool>;
++		anyka,pool-size = <0xc00000>;
++	};
++
++	uart0: serial@20130000 {
++		compatible = "anyka,ak3918ev300-uart";
++		reg = <0x20130000 0x100>, <0x20140000 0x100>, <0x48001000 0x80>;
++		interrupts = <10>;
++	};
++
++	adc_dac: codec@20110000 {
++		compatible = "anyka,ak39ev330-adc-dac";
++		reg = <0x08000000 0x100>,
++		      <0x20110000 0x8008>;
++		interrupts = <6>, <7>;
++		/*
++		 * Speaker-amp shutdown. The vendor board file for THIS machine
++		 * (mach-ak3918ev300_jw_f37_v10.c: akpcm pdata .spk_down_gpio.pin
++		 * = AK_GPIO_41, dir OUT, default LOW) puts it on GPIO 41 = gpio1
++		 * line 9. The earlier port used GPIO 14, which is one of the freed
++		 * RMII pads (this board has no Ethernet) and NOT the amp -- a
++		 * mis-RE that would have left audio output dead.
++		 */
++		speak-gpios = <&gpio1 9 0>;
++		speak-gpios-en = <0>;	/* enable = low (pin high = spk_down/mute) */
++		status = "okay";
++	};
++
++/* ===== GWell/Yoosee board specifics (from the vendor 3.4.35 board file
++ * mach-ak3918ev300_jw_f37_v10.c) ===== */
++/* NOTE: the wifi (GPIO 0) power hog lives INSIDE its gpio-controller node
++ * above (gpio0); root-level hogs are never parsed by gpiolib-of. The SD power
++ * switch (GPIO 42) is no hog any more: akmci owns it (power-gpios, C96). */
++
++motors {
++	compatible = "simple-bus";
++
++	motor_h: motor@0 {
++		compatible = "gwell,ak39-motor";
++		label = "ak-motor0";
++		phase-gpios = <&gpio2 1 0>, <&gpio2 2 0>, <&gpio2 3 0>, <&gpio0 6 0>;
++		/* no limit switches on this board (vendor gpio_hit = -1) */
++		/* Step rate, NOT a load speed. get_delay_by_speed(): higher value =>
++		 * smaller per-step delay. 100 => ~2 ms/step (500 pps) = the controller's
++		 * MAX rate, which exceeds a geared PTZ stepper's pull-in rate from a dead
++		 * stop. The driver now RAMPS: every move starts at start-speed (safe
++		 * pull-in) and accelerates to angular-speed (cruise) over accel-steps,
++		 * decelerating symmetrically before it stops. That makes a faster cruise
++		 * safe. angular-speed is a conservative default; raise it (or pass a
++		 * higher speed to akmotor, no reflash) to find this unit's max reliable
++		 * cruise, then set it here. start-speed should stay near the known-good
++		 * ~58 ms/step pull-in (3). */
++		angular-speed = <6>;	/* cruise ~29 ms/step (~34 pps), 2x stock */
++		start-speed = <3>;	/* pull-in ~58 ms/step (stock) */
++		accel-steps = <48>;	/* ramp length start<->cruise */
++	};
++
++	motor_v: motor@1 {
++		compatible = "gwell,ak39-motor";
++		label = "ak-motor1";
++		phase-gpios = <&gpio0 7 0>, <&gpio0 8 0>, <&gpio0 9 0>, <&gpio2 4 0>;
++		angular-speed = <6>;	/* cruise ~29 ms/step; ramp from start-speed, see motor@0 */
++		start-speed = <3>;
++		accel-steps = <48>;
++	};
++};
++
++};
