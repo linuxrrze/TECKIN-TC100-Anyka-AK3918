@@ -1,7 +1,7 @@
 # GWell / Yoosee PTZ camera (AK3918EV300_JW_F37_V10)
 
 A camera sold under the TC100 name, with other parts than the TECKIN TC100 this firmware is made for.
-**Work in progress.** Linux 6.18.67 boots on the camera from flash: SD card, sensor, motors, Wi-Fi firmware and
+**Work in progress.** Linux 6.18.67 boots on the camera from flash: SD card, sensor, motors, speaker, Wi-Fi firmware and
 the services start. Long runs are not tested yet. The SD card still held release 3.4.0.
 
 | | This board |
