@@ -16,6 +16,7 @@
 # Progress: tc100-3/install66.log on the card and /tmp/install66.status (one line, for the web page).
 # While it runs it holds the flash-write lock /tmp/update66.running (v3/install/flash-lock.sh): the web restart and
 # shutdown, the reset button, the scheduled reboot and a web update refuse until it ends (released on every exit).
+grep -qs GWell /proc/device-tree/model && { echo "not on this camera: its flash layout is not the TC100's (v3/gwell/README.md); nothing is written"; exit 1; }
 C=/mnt/sd
 K=$C/tc100-3
 LOG=$K/install66.log

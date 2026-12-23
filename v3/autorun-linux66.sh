@@ -7,9 +7,21 @@
 # /mnt/sd/v3 in SD mode, and when the mount came at step 0b everything before it read an empty /mnt: the host name of
 # config/hostname.conf fell back to "tc100" (and the DHCP request was sent again with it), and the boot milestones,
 # the Wi-Fi country, WIFI_AMPDU_TX, VM_TUNE and the privilege hardening below were skipped on the card.
+# GWell PTZ camera (v3/gwell/README.md): its blocks below run on that board only
+GW=0; grep -qs GWell /proc/device-tree/model && GW=1
 if [ ! -f /tmp/flashmode ] && ! grep -q ' /mnt vfat ' /proc/mounts && [ -b /dev/mmcblk0p1 ]; then
   mkdir -p /mnt/sd/sd
   mount -t vfat -o rw,noatime /dev/mmcblk0p1 /mnt && mount -t vfat -o rw,noatime /dev/mmcblk0p1 /mnt/sd
+fi
+if [ $GW = 1 ]; then
+  # synchronous writes: the boot watchdog (ak_wdt_reboot) resets without an unmount, which left broken FAT chains
+  for _mp in /mnt /mnt/sd; do grep -q " $_mp vfat " /proc/mounts && mount -o remount,sync "$_mp" 2>/dev/null; done
+  # an older initramfs of this board has neither of the two (web pages: 502; an address asked for but never set)
+  [ -x /usr/sbin/httpd ] || { mkdir -p /usr/sbin; ln -sf /bin/busybox /usr/sbin/httpd; }
+  if [ ! -x /usr/share/udhcpc/default.script ]; then
+    mkdir -p /usr/share/udhcpc; cp /mnt/v3/gwell/udhcpc.script /usr/share/udhcpc/default.script; chmod 755 /usr/share/udhcpc/default.script
+    ip -4 addr show wlan0 2>/dev/null | grep -q 'inet ' || { killall udhcpc 2>/dev/null; udhcpc -i wlan0 -b -t 20 -T 1 -A 5 -x hostname:"$(hostname)" >/dev/null 2>&1; }
+  fi
 fi
 [ -f /mnt/scripts/boot-milestones.sh ] && sh /mnt/scripts/boot-milestones.sh autorun_start
 echo "[tc100-v3] Starting V3 services..." > /dev/console
@@ -96,11 +108,14 @@ sh -c '. /mnt/scripts/secret-modes.sh && privdrop_enabled /mnt/config && privdro
 
 bt step_0
 # 0. Start Hardware Watchdog keeper (feed every 15s, 60s timeout)
+# (GWell: at the end of this script, so that a start that hangs is still ended by the boot watchdog)
+[ $GW = 1 ] || {
 killall watchdog 2>/dev/null
 watchdog -t 15 -T 60 /dev/watchdog >/dev/null 2>&1 &
 # never the out-of-memory victim: without its keeper the hardware watchdog restarts the camera 60 s later, even in
 # the middle of a flash write
 echo -1000 > /proc/$!/oom_score_adj 2>/dev/null
+}
 
 bt step_0b
 # 0b. The card at /mnt in SD mode: done at the very top of this script (HOSTNAME-SD, 2026-12-08).
@@ -744,3 +759,10 @@ done
 
 [ -f /mnt/scripts/boot-milestones.sh ] && sh /mnt/scripts/boot-milestones.sh boot_complete
 echo "[tc100-v3] All services initialized successfully." > /dev/console
+
+if [ $GW = 1 ]; then
+  [ -e /dev/watchdog ] || mknod /dev/watchdog c 10 130
+  killall watchdog 2>/dev/null
+  watchdog -t 15 -T 60 /dev/watchdog >/dev/null 2>&1 &
+  echo -1000 > /proc/$!/oom_score_adj 2>/dev/null
+fi

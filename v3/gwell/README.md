@@ -13,7 +13,7 @@ the services start. Long runs are not tested yet. The SD card still held release
 | Pan / tilt | two stepper motors, no limit switches |
 | SD card | 1 bit; power switch on GPIO 42, low = on |
 
-**Do not use the web update or the flash install on this board.** Its flash layout is not the TC100's.
+**The web update and the flash install do not work on this board.** Its flash layout is not the TC100's.
 The device tree marks every partition read-only, and there is on purpose no profile in `v3/board/`, so the
 installer refuses the camera. Flash it with an external programmer and keep a full dump.
 
@@ -47,9 +47,16 @@ Keep that folder outside the repository. The result holds the data of your camer
 
 ## Card
 
-- `config/isp_h62_mipi_1lane.conf`: the sensor tuning of the stock firmware.
-- `config/rtspserver.conf`: `mainres=720`. The sensor gives no more than 1280x720.
-- `bin/akmotor`: static build of `akmotor.c`, used by `www/cgi-bin/motor.cgi` of this folder. Copy it and
-  `www/ptz.html` to the `www/` of the card (English only, not in the menu: open `/ptz.html`).
-- `gwell-h62.conf` here describes the board. The IR-cut and LED pins are not confirmed. On this board GPIO 81,
-  one of the two IR-cut pins of the TC100, is a reset line in the stock kernel's table.
+The system runs from the SD card. `make-card.sh` makes its folder from the SD card package of the release:
+
+    npm ci --prefix src/webui
+    v3/gwell/make-card.sh tc100-3.5.0-sd ../card ../card-extra
+
+`../card-extra` holds your own files: `config/isp_h62_mipi_1lane.conf` (the sensor tuning of the stock firmware),
+`wifi.txt`, `config/user.pwd`. The package gets the pages of this branch, the pan / tilt page (`akmotor.c`,
+`www/ptz.html`, `www/cgi-bin/motor.cgi`; English only), `mainres=720` (the sensor gives no more than 1280x720) and
+the board profile `gwell-h62.conf`. The IR-cut and LED pins are not confirmed; GPIO 81, one of the two IR-cut pins
+of the TC100, is a reset line in the stock kernel's table.
+
+On this camera (`GWell` in the device tree's model) `install66.sh`, `update66.sh`, `restore-stock.sh` and `flashw`
+write nothing.

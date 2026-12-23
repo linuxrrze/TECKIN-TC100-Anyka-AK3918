@@ -14,6 +14,7 @@
 # shutdown, the reset button, the scheduled reboot, a web update and an SD install refuse until the run ends. The same
 # services as the web update are stopped first; crond and the reset button come back at the end (the camera still runs
 # the 3.0 card: the button can restart it), the other services with the restart.
+grep -qs GWell /proc/device-tree/model && { echo "not on this camera: its flash layout is not the TC100's (v3/gwell/README.md); nothing is written"; exit 1; }
 CHECK=; [ "$1" = --check ] && { CHECK=1; shift; }
 F=${1:-/mnt/sd/tc100-3/backup/flash-stock.bin}
 FLASHW=/mnt/v3/linux66-sd/flashw

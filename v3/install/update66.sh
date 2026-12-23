@@ -12,6 +12,7 @@
 # (tc100test/c66.img) starts the camera, and Settings -> Install to flash writes everything again.
 # Status: /tmp/update66.status (one line) and, with a card, tc100-3/update66.log (tc100-3/backup/update66.log on an
 # install card, see icard_mount).
+grep -qs GWell /proc/device-tree/model && { echo "not on this camera: its flash layout is not the TC100's (v3/gwell/README.md); nothing is written"; exit 1; }
 ST=/tmp/update66.status
 part_size() { for d in /sys/class/mtd/mtd[0-9]*; do case $d in *ro) continue;; esac; [ "$(cat $d/name)" = "$1" ] && { cat $d/size; return 0; }; done; return 1; }
 # BEGIN f6 (tests extract this block)

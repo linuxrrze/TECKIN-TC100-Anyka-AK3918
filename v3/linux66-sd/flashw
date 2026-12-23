@@ -9,6 +9,7 @@
 #   options before the partition name:
 #     -m MD5   refuse unless the file has this md5 (the one published with the image)
 #     -b DIR   save the partition into DIR/<partition>-<date>.bin first (read back and size-checked)
+grep -qs GWell /proc/device-tree/model && { echo "not on this camera: its flash layout is not the TC100's (v3/gwell/README.md); nothing is written"; exit 1; }
 ALLOW="${FLASHW_ALLOW:-cfga cfgb}"
 find_mtd() { for d in /sys/class/mtd/mtd[0-9]*; do case $d in *ro) continue;; esac; [ "$(cat $d/name)" = "$1" ] && { echo "${d##*/}"; return 0; }; done; return 1; }
 if [ "$1" = -B ]; then

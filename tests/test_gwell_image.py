@@ -62,3 +62,11 @@ def test_board_is_not_installable():
     for n in os.listdir(os.path.join(ROOT, "v3", "board")):
         with open(os.path.join(ROOT, "v3", "board", n)) as f:
             assert "0xa062" not in f.read()
+
+
+def test_flash_writers_refuse_the_board():
+    """Every script that writes the TC100's flash layout stops on this camera before it does anything."""
+    for n in ("install/install66.sh", "install/update66.sh", "install/restore-stock.sh", "linux66-sd/flashw"):
+        with open(os.path.join(ROOT, "v3", n)) as f:
+            code = [line for line in f if line.strip() and not line.startswith("#")]
+        assert code[0].startswith("grep -qs GWell /proc/device-tree/model && {") and "exit 1" in code[0], n
