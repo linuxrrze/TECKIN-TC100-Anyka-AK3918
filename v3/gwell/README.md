@@ -1,21 +1,69 @@
 # GWell / Yoosee PTZ camera (AK3918EV300_JW_F37_V10)
 
-A camera sold under the TC100 name, with other parts than the TECKIN TC100 this firmware is made for.
-**Work in progress.** Linux 6.18.67 boots on the camera from flash: SD card, sensor, motors, speaker, Wi-Fi firmware and
-the services start. Long runs are not tested yet. The SD card still held release 3.4.0.
+A pan / tilt camera with the same SoC as the TECKIN TC100 this firmware is made for, but other parts around it.
 
-| | This board |
-|---|---|
-| Sensor | SOI JX-H62 (id `0xa062`), MIPI 1 lane, 360 Mbps, 1280x720 (the "F37" of the board name is misleading) |
-| Wi-Fi | RDA5995, USB `1e04:8888` |
-| Flash | Fudan FM25Q64, 8 MiB (JEDEC `a14017`) |
-| RAM | 64 MB; started with `mem=30M`, video pools above |
-| Pan / tilt | two stepper motors, no limit switches |
-| SD card | 1 bit; power switch on GPIO 42, low = on |
+**Status (2026-12-23):** release 3.5.0 runs on the camera with Linux 6.18.67, the kernel in the flash and the system
+on the SD card. Video, web interface, Wi-Fi, SD card, pan / tilt and speaker work. Tested on one camera; runs of
+several days are not tested yet.
 
-**The web update and the flash install do not work on this board.** Its flash layout is not the TC100's.
-The device tree marks every partition read-only, and there is on purpose no profile in `v3/board/`, so the
-installer refuses the camera. Flash it with an external programmer and keep a full dump.
+## Hardware
+
+| Part | This board | TC100, for comparison |
+|---|---|---|
+| Board | `AK3918EV300_JW_F37_V10` (name in the vendor's kernel source) | YZ01-V1.0.0 |
+| SoC | Anyka AK3918EV300, ARM926EJ-S | same |
+| RAM | 64 MB; Linux gets 30 MB (`mem=30M`), the video buffers are above | 64 MB |
+| Flash | Fudan FM25Q64, 8 MiB SPI NOR (JEDEC `a14017`) | XM25QH64A and others, 8 MiB |
+| Boot loader | U-Boot 2013.10.0-AK_V3.0.08 (Jan 07 2020) | AK_V3.0.05 |
+| Sensor | SOI JX-H62 (id `0xa062`), MIPI 1 lane, 360 Mbps, 1280x720. The "F37" of the board name is misleading | JX-F23, MIPI 2 lanes, 1080p |
+| Wi-Fi | RDA5995 on USB (`1e04:8888`), 802.11b/g/n | RTL8188FU (`0bda:f179`) |
+| SD card | 1 data line, FAT32 | |
+| Pan / tilt | two 4-phase stepper motors, no limit switches | none |
+| Sound | speaker with an amplifier; microphone not tested | speaker, microphone |
+| Serial console | 115200 8N1, 3.3 V | |
+
+### GPIO
+
+| GPIO | Use | Confirmed on the camera |
+|---|---|---|
+| 0 | Wi-Fi power, high = on | yes |
+| 7, 8, 9, 68 | pan motor (`/dev/ak-motor1`) | yes; the vendor source names it tilt |
+| 65, 66, 67, 6 | tilt motor (`/dev/ak-motor0`) | yes; the vendor source names it pan |
+| 27 / 28 | I2C clock / data of the sensor | yes |
+| 41 | speaker amplifier, low = on | yes |
+| 42 | SD card power, low = on | yes |
+| 49 | sensor reset | yes |
+| 5 | system LED, high = on | no, vendor source |
+| 69 | infrared LEDs, high = on | no, vendor source |
+| 80 | IR-cut filter, low = day | no, vendor source |
+| 81 | reset (line or button, the vendor source has both). One of the two IR-cut pins of the TC100 | no |
+| 82 | SD card detect; the kernel does not use it | no, vendor source |
+| 84 | PIR motion sensor, input | no, vendor source |
+
+A GPIO works only when its pad is switched to GPIO in the SoC's shared-pin registers, which the kernel's GPIO driver
+does not do. The motor driver does it for its eight pins.
+
+### Flash layout
+
+| Offset | Size | Content |
+|---|---|---|
+| `0x000000` | `0x038000` | U-Boot and its partition table |
+| `0x038000` | `0x180000` | stock kernel |
+| `0x1B8000` | `0x001000` | MAC address |
+| `0x1B9000` | `0x001000` | U-Boot environment |
+| `0x1BA000` | `0x200000` | stock system (A and B) |
+| `0x3BA000` | `0x1C3000` | **this kernel** (uImage with the device tree) |
+| `0x57D000` | `0x1ED000` | **this initramfs** |
+| `0x76A000` | `0x096000` | rest of the stock flash |
+
+**The web update and the flash install do not work on this board**, because this is not the TC100's layout. The
+device tree marks every partition read-only, the scripts that write the flash refuse this camera, and there is on
+purpose no profile in `v3/board/`. Flash it with an external programmer and keep a full dump.
+
+### Known limits
+
+- 720p at most, and no 3D noise reduction: the video memory is too small for its reference picture.
+- Infrared LEDs, IR-cut filter, PIR sensor and microphone: not tested.
 
 ## Kernel
 
@@ -55,8 +103,7 @@ The system runs from the SD card. `make-card.sh` makes its folder from the SD ca
 `../card-extra` holds your own files: `config/isp_h62_mipi_1lane.conf` (the sensor tuning of the stock firmware),
 `wifi.txt`, `config/user.pwd`. The package gets the pages of this branch, the pan / tilt page (`akmotor.c`,
 `www/ptz.html`, `www/cgi-bin/motor.cgi`; English only), `mainres=720` (the sensor gives no more than 1280x720) and
-the board profile `gwell-h62.conf`. The IR-cut and LED pins are not confirmed; GPIO 81, one of the two IR-cut pins
-of the TC100, is a reset line in the stock kernel's table.
+the board profile `gwell-h62.conf`.
 
 On this camera (`GWell` in the device tree's model) `install66.sh`, `update66.sh`, `restore-stock.sh` and `flashw`
 write nothing.

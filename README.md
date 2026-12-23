@@ -188,6 +188,11 @@ The up-to-date list is [docs/known-issues.md](docs/known-issues.md).
 
 ## Other brands and compatible hardware
 
+> **In this branch: GWell / Yoosee pan / tilt camera** (board `AK3918EV300_JW_F37_V10`: sensor JX-H62, Wi-Fi RDA5995,
+> two motors). Release 3.5.0 runs on it with its own Linux 6.18 kernel. It needs an external flash programmer: the
+> installation described above is for the TC100 only. Hardware, kernel and card:
+> [v3/gwell/README.md](v3/gwell/README.md).
+
 The Anyka AK3918EV300 is used in many budget Wi-Fi cameras sold under other names (Tuya, V380, ESCAM, generic mini
 cameras...). This firmware may run on some of them with small changes; they usually differ by image sensor, Wi-Fi chip,
 flash size or GPIOs. The installer checks the board profile (`v3/board/*.conf`) and **never writes the flash of a board
