@@ -35,8 +35,15 @@ reset are bit 20 in the vendor source, not 18).
 `S39tc100-linux66` of this repository) into a dump of the camera. The dump's U-Boot environment must already
 load them from `0x3BA000` and `0x57D000`; the script checks it.
 
-The RDA5995 firmware (`rda5995_usb_*.bin`) is not in this repository. Put it in `lib/firmware/` of a folder and
-pass that folder with `--overlay`. The result holds the data of your camera: do not publish it.
+The RDA5995 firmware (`rda5995_usb_*.bin`) is not in this repository because it came without a licence.
+`fetch-rda-firmware.sh` downloads it from a fixed commit of
+[OpenIPC/rda-wlan](https://github.com/OpenIPC/rda-wlan) and checks the SHA-256 of each file:
+
+    v3/gwell/fetch-rda-firmware.sh ../overlay
+    v3/gwell/build-image.py --overlay ../overlay --base DUMP.bin --kernel zImage \
+        --dtb ak3918ev300-gwell.dtb --initrd c66rd.gz --out IMAGE.bin
+
+Keep that folder outside the repository. The result holds the data of your camera: do not publish it.
 
 ## Card
 
